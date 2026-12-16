@@ -1,115 +1,93 @@
-import { randomUUID } from "node:crypto";
 import * as log from "./log.mjs";
 import * as mailbox from "./mailbox.mjs";
-import { changed, launch, member } from "./sessions.mjs";
-import { locked, rewrite, session } from "./state.mjs";
+import { addNews } from "./state.mjs";
 
-const COPY_LENGTH = 2000;
+const MESSAGE_LENGTH = 100_000, COPY_LENGTH = 200;
+const TAGS = /<(?=\/?(?:message|attached|typed|thread|subagent|job)\b)/gi;
 
-// Only core writes these tags in what an agent reads. In every text of `value`, their `<` is shown as `&lt;`.
-export function inert(value) {
-  if (typeof value === "string") return value.replace(/<(?=\/?(?:message|copy|attached|typed)\b)/gi, "&lt;");
-  if (Array.isArray(value)) return value.map(inert);
-  return value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, part]) => [key, inert(part)])) : value;
+// Only we write these tags. In any other text their `<` becomes `&lt;`.
+export const inert = text => text.replace(TAGS, "&lt;");
+
+const quote = value => inert(String(value)).replaceAll('"', "&quot;").replace(/\s+/g, " ");
+
+export function tag(name, row, text = "", inside = []) {
+  const head = [name, ...Object.entries(row).filter(([, value]) => value !== undefined).map(([key, value]) => `${key}="${quote(value)}"`)].join(" ");
+  const body = [...inside, ...(text ? [inert(text)] : [])];
+  return body.length ? `<${head}>\n${body.join("\n")}\n</${name}>` : `<${head}/>`;
 }
 
-const escape = value => String(value).replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-const attributes = values => Object.entries(values).filter(([, value]) => value !== undefined).map(([key, value]) => ` ${key}="${escape(value)}"`).join("");
-
-export function wrap(item) {
-  if (item.type === "copy") return `<copy${attributes({ id: item.id, from: item.from, "from-title": item.fromTitle, to: item.to, "to-title": item.toTitle, cut: item.cut })}>\n${inert(item.text)}\n</copy>`;
-  const attached = (item.attached ?? []).map(part => `<attached${attributes({ from: "user", id: part.id })}>\n${inert(part.text)}\n</attached>\n`).join("");
-  return `<message${attributes({ id: item.id, from: item.from, "from-title": item.fromTitle })}>\n${attached}${inert(item.text)}\n</message>`;
+export function wrap({ type, id, from, fromTitle, to, toTitle, state, text, attached = [], cut, aside }) {
+  if (type === "thread") return tag("thread", { id: from, title: fromTitle, state }, text);
+  const between = aside ? { to, to_title: toTitle, cut } : {};
+  return tag("message", { id, from, from_title: fromTitle, ...between }, text, attached.map(part => tag("attached", { from: "user", id: part.id }, part.text)));
 }
 
-// A party on the `from` or `to` side of an item: its address, and with a session's id its title.
+// A party on the `from` or `to` side of an item: a client's name, or a session's address and title.
 function party(side, record) {
   if (!record) return { [side]: "user" };
+  if (typeof record === "string") return { [side]: record };
   if (record.kind === "coordinator") return { [side]: "coordinator" };
   return { [side]: record.id, [`${side}Title`]: record.title };
 }
 
-function copy(stateDir, project, entry) {
-  const cut = entry.text.length > COPY_LENGTH;
+const shorten = (text, length = COPY_LENGTH) => text.length > length ? `${text.slice(0, length)}…` : text;
+
+function copy(stateDir, project, item) {
+  const { text, attached } = item, length = Math.max(text.length, ...(attached ?? []).map(part => part.text.length));
   mailbox.put(stateDir, project, {
-    type: "copy", id: entry.id, from: entry.from, fromTitle: entry.fromTitle, to: entry.to, toTitle: entry.toTitle, text: cut ? entry.text.slice(0, COPY_LENGTH) : entry.text,
-    ...(cut ? { cut: `${COPY_LENGTH} of ${entry.text.length}` } : {}), created: entry.created,
-  });
+    ...item, text: shorten(text), attached: attached?.map(part => ({ ...part, text: shorten(part.text) })),
+    cut: length > COPY_LENGTH ? `${COPY_LENGTH} of ${length}` : undefined,
+  }, true);
 }
 
 function attachments(stateDir, sender, ids = []) {
-  if (!Array.isArray(ids)) throw new Error("attach must be a list of ids");
-  if (ids.length && !sender?.project) throw new Error("Only a session in a project can attach the user's words");
   return ids.map(id => {
-    const entry = log.read(stateDir, sender.project, id);
-    if (entry?.from !== "user") throw new Error(`${id} is not something the user said in this project`);
-    return { id, text: entry.text };
+    const said = sender.project && log.read(stateDir, sender.project, id)?.attached?.find(part => part.id === id);
+    if (!said) throw new Error(`${id} is not something the user said in this project`);
+    return said;
   });
 }
 
-// What a sender may send: its text, and the user's words it carries along.
-export function draft(stateDir, sender, value, attach) {
-  if (typeof value !== "string" || !value.length || value.length > 100000) throw new Error("A message is 1 to 100000 characters");
-  return { text: value, attached: attachments(stateDir, sender, attach) };
+export function checkLength(...texts) {
+  if (texts.some(text => typeof text !== "string" || text.length > MESSAGE_LENGTH) || !texts.join("")) throw new Error(`A message is 1 to ${MESSAGE_LENGTH} characters`);
 }
 
-function recipient(stateDir, sender, to) {
-  if (!sender) return session(stateDir, to);
-  if (sender.kind === "plain") throw new Error("A session outside a project can send only to the user");
-  const found = member(stateDir, sender, to);
-  if (found.id === sender.id) throw new Error("Send to another session, not yourself");
-  return found;
+export function draft(stateDir, sender, text, attach) {
+  checkLength(text);
+  return { text, attached: attachments(stateDir, sender, attach) };
 }
 
-export function save(stateDir, sender, receiver, { text, attached }) {
-  const item = {
-    type: "message", id: randomUUID(), ...party("from", sender), ...(sender ? { session: sender.id } : {}), ...party("to", receiver),
-    text, ...(attached.length ? { attached } : {}), created: new Date().toISOString(),
-  };
-  const project = sender?.project ?? receiver?.project;
+// Every message of a project is logged. Its coordinator gets a copy of what is said in a thread without it.
+function logged(stateDir, sender, receiver, { id = mailbox.newId(), ...fields }) {
+  const item = { type: "message", id, ...party("from", sender), session: sender?.id, ...party("to", receiver), ...fields, created: new Date().toISOString() };
+  const project = sender?.project ?? receiver?.project, thread = [sender, receiver].find(record => record?.kind === "thread");
   if (project) log.record(stateDir, project, item);
-  const thread = [sender, receiver].find(record => record?.kind === "thread");
   if (thread && sender?.kind !== "coordinator" && receiver?.kind !== "coordinator") copy(stateDir, thread.project, item);
-  mailbox.put(stateDir, receiver?.id ?? "user", item);
   return item;
 }
 
-export async function send(stateDir, sender, to, value, attach, io) {
-  const checked = draft(stateDir, sender, value, attach);
-  if (to === "user") {
-    if (!sender) throw new Error("A message to the user comes from a session");
-    save(stateDir, sender, undefined, checked);
-    return {};
-  }
-  const receiver = recipient(stateDir, sender, to);
-  await locked(stateDir, receiver.id, () => {
-    const current = session(stateDir, receiver.id);
-    if (current.resolved) {
-      if (sender?.kind === "thread" && current.kind === "thread") throw new Error("This thread is resolved; only its coordinator or the user can reopen it");
-      rewrite(stateDir, receiver.id, () => ({ resolved: false }));
-    }
-    save(stateDir, sender, current, checked);
-  }, io);
-  return changed(stateDir, receiver.id, io, receiver.kind === "thread" ? await launch(stateDir, receiver.id, io) : {});
+export function save(stateDir, sender, receiver, { attached = [], ...message }) {
+  const item = logged(stateDir, sender, receiver, { ...message, ...(attached.length ? { attached } : {}) });
+  mailbox.put(stateDir, receiver?.id ?? "user", item);
+  if (sender.id && !receiver) addNews(stateDir, sender.id);
+  return item;
 }
 
-export function typed(stateDir, record, value) {
-  if (!record.project || typeof value !== "string" || !value.trim()) return {};
-  const entry = log.record(stateDir, record.project, { type: "typed", id: randomUUID(), from: "user", ...party("to", record), text: value, created: new Date().toISOString() });
-  if (record.kind === "thread") copy(stateDir, record.project, entry);
-  const [line] = value.trim().split("\n");
-  return { id: entry.id, content: `<typed${attributes({ id: entry.id })}>${inert(line.slice(0, 80))}</typed>` };
+export function typed(stateDir, record, text) {
+  if (!record.project || !text.trim()) return {};
+  const id = mailbox.newId();
+  logged(stateDir, undefined, record, { id, text: "", attached: [{ id, text }] });
+  return { id, content: tag("typed", { id }, shorten(text.trim().replace(/\s+/g, " "), 80)) };
 }
 
-export function answered(stateDir, record, value) {
-  if (record.kind !== "thread" || typeof value !== "string" || !value.trim()) return;
-  copy(stateDir, record.project, log.record(stateDir, record.project, {
-    type: "answer", id: randomUUID(), ...party("from", record), session: record.id, to: "user", text: value, created: new Date().toISOString(),
-  }));
+export function said(stateDir, record, text) {
+  if (!text) return;
+  if (record.kind === "thread") logged(stateDir, record, undefined, { text });
+  addNews(stateDir, record.id);
 }
 
 export function read(stateDir, reader, id) {
   const entry = log.read(stateDir, reader.project, id);
-  if (!entry) throw new Error(`No message ${JSON.stringify(id)} in this project`);
+  if (!entry) throw new Error(`No message ${id} in this project`);
   return entry;
 }

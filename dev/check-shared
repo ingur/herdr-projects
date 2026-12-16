@@ -1,0 +1,11 @@
+#!/bin/sh
+# The files in the shared folders of the three plugins are copies. This fails when two copies differ, or when core and tag.ts know different tags.
+cd "$(dirname -- "$0")/../.." || exit 1
+for file in pi-background/src/shared/* pi-subagents/src/shared/* herdr-projects/pi/shared/*; do
+  for copy in */src/shared/"${file##*/}" */pi/shared/"${file##*/}"; do
+    [ ! -f "$copy" ] || cmp "$file" "$copy" || differs=1
+  done
+done
+tags() { grep -o "/<(?.*" "$1"; }
+[ "$(tags herdr-projects/core/messages.mjs)" = "$(tags pi-subagents/src/shared/tag.ts)" ] || { echo "the tags in core/messages.mjs and shared/tag.ts differ"; differs=1; }
+exit "${differs:-0}"

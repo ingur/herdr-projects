@@ -1,6 +1,6 @@
 import { rmSync } from "node:fs";
 import { join } from "node:path";
-import { readJson, UUID, writeJson } from "./state.mjs";
+import { readJson, writeJson } from "./state.mjs";
 
 const folder = (stateDir, project) => join(stateDir, "logs", project);
 
@@ -9,9 +9,6 @@ export function record(stateDir, project, entry) {
   return entry;
 }
 
-export function read(stateDir, project, id) {
-  if (typeof id !== "string" || !UUID.test(id)) return undefined;
-  return readJson(join(folder(stateDir, project), `${id}.json`));
-}
+export const read = (stateDir, project, id) => /^message-[0-9a-f]{8}$/.test(id) ? readJson(join(folder(stateDir, project), `${id}.json`)) : undefined;
 
 export const discard = (stateDir, project) => rmSync(folder(stateDir, project), { recursive: true, force: true });

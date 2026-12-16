@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// The mail cases on real pi and real hc. The model is scripted here, so a run costs nothing and needs no login.
+// The mail cases on real pi and real hc, with pi-background and pi-subagents from the folders next to this one.
+// The model is scripted here, so a run costs nothing and needs no login.
 // `dev/mail` runs every case; `dev/mail esc compact` runs those two.
 import { execFile } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -14,23 +15,24 @@ const stateDir = join(root, "herdr-projects"), folder = join(root, "work"), agen
 const core = "p-mail", coreState = join(process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state"), "herdr-core", core);
 
 for (const name of ["HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE"]) delete process.env[name];
-Object.assign(process.env, { HC_SESSION: core, PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1" });
+process.env.HC_SESSION = core;
 const client = await import("../core/client.mjs"), mailbox = await import("../core/mailbox.mjs"), adapter = await import("../pi/adapter.mjs");
 const io = { adapter }, run = promisify(execFile);
 
-// The model. The last text it is given decides its answer: `DO tool {json}` calls that tool, `SLEEP n` runs
-// `sleep n`, a request to summarize gets `summary`, anything else is echoed without its tags. After a tool result it says ok.
-const requests = [], model = { delay: 0, summary: { text: "Summary." } };
+// The model. The last text it is given decides its answer: `CALL tool {json}` calls that tool, `SLEEP n` runs `sleep n`,
+// `FAIL` fails, a request to summarize gets `summary`, anything else is answered with `heard:` and itself without its tags. After a tool result it says ok.
+const requests = [], model = { delay: 0, down: false, summary: { text: "Summary." } };
 const textOf = message => typeof message.content === "string" ? message.content : (message.content ?? []).map(part => part.text ?? "").join("\n");
 
 function answer(messages) {
   if (textOf(messages[0]).includes("summarization")) return model.summary;
   const last = messages.at(-1), said = textOf(last);
   if (last.role === "tool") return { text: "ok" };
-  const call = [...said.matchAll(/^DO (\w+) (\{.*\})$/gm)].at(-1), sleep = said.match(/^SLEEP (\d+)$/m);
+  if (model.down || /^FAIL$/m.test(said)) return { error: "Your credit balance is too low" };
+  const call = [...said.matchAll(/^CALL (\w+) (\{.*\})$/gm)].at(-1), sleep = said.match(/^SLEEP (\d+)$/m);
   if (call) return { tool: call[1], args: call[2] };
   if (sleep) return { tool: "bash", args: JSON.stringify({ command: `sleep ${sleep[1]}` }) };
-  return { text: `echo: ${said.replace(/<[^>]*>/g, "").trim().replace(/\s+/g, " ").slice(0, 60)}` };
+  return { text: `heard: ${said.replace(/<[^>]*>/g, "").trim().replace(/\s+/g, " ").slice(0, 60)}` };
 }
 
 const server = createServer((request, response) => {
@@ -46,6 +48,7 @@ const server = createServer((request, response) => {
     await new Promise(done => setTimeout(done, model.delay * 1000));
     entry.answered = Date.now();
     const reply = answer(messages);
+    if (reply.error) return response.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: reply.error } }));
     const chunk = (delta, finish = null) => response.write(`data: ${JSON.stringify({ id: "c", object: "chat.completion.chunk", model: "script", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
     response.writeHead(200, { "content-type": "text/event-stream" });
     if (reply.text) chunk({ role: "assistant", content: reply.text });
@@ -71,171 +74,222 @@ function expect(truth, what) {
   if (!truth) throw new Error(`expected: ${what}`);
 }
 
-const view = async id => (await client.list({ stateDir }, io)).sessions.find(session => session.id === id);
+const call = (action, options) => client[action]({ stateDir, ...options }, io);
+const sessions = async () => (await call("list")).sessions;
+const view = async id => (await sessions()).find(session => session.id === id);
 const terminal = async id => (await view(id)).terminal;
-const from = kind => requests.filter(request => request.from === kind);
-// How many of the items core wrote into the conversation open with `opening` and hold `word`.
-const items = request => request.messages.filter(message => message.role === "user").map(message => message.text).join("\n").match(/<(message|copy|typed) [^>]*>[^]*?<\/\1>/g) ?? [];
-const holds = (request, opening, word) => items(request).filter(item => new RegExp(`^<${opening}[ >]`).test(item) && item.includes(word)).length;
-const startedBy = (kind, word) => from(kind).filter(request => holds({ messages: request.messages.slice(-1) }, "message", word)).length;
-const send = (to, text) => client.send({ stateDir, to, text }, io);
+const pid = async id => JSON.parse(await hc("get", await terminal(id), "--json")).pid;
+const script = (to, text) => call("send", { from: "Test", to, text });
+const phone = (to, said, text) => call("send", { from: "Phone", to, said, text });
 const type = async (id, text) => hc("send", await terminal(id), text);
+const tool = (id, name, args) => type(id, `CALL ${name} ${JSON.stringify(args)}`);
 const press = async (id, ...keys) => hc("keys", await terminal(id), ...keys);
 const screen = async id => hc("read", await terminal(id));
+const userMail = () => mailbox.read(stateDir, "user").items;
+const forUser = word => userMail().filter(item => item.text.includes(word));
+const clear = () => call("collect", { taken: userMail().map(item => item.id) });
 
-// The next request the session makes after `count` of them.
-const next = (kind, count) => until(`a run of the ${kind}`, () => from(kind)[count]);
+const from = kind => requests.filter(request => request.from === kind);
+const results = word => requests.flatMap(request => request.messages).filter(message => message.role === "tool" && message.text.includes(word));
+// What was written into the conversation between tags. A message with a `to` is a copy.
+const items = request => request.messages.filter(message => message.role === "user").map(message => message.text).join("\n").match(/<(message|thread|typed|job|subagent) [^>]*?(?:\/>|>[^]*?<\/\1>)/g) ?? [];
+const along = item => /^<message [^>]* to="/.test(item);
+const count = (request, tag, word) => items(request).filter(item => new RegExp(`^<${tag}[ >]`).test(item) && item.includes(word)).length;
+const startedBy = (kind, word) => from(kind).filter(request => count({ messages: request.messages.slice(-1) }, "message", word)).length;
 
-// No run, nothing queued, and every item out of the mailbox.
-const quiet = id => until("the session is idle with an empty mailbox", async () => {
-  const { state, status } = await view(id);
-  return state === "running" && status !== "working" && !mailbox.read(stateDir, id).items.length;
+// The model has been given this word as the last thing.
+const given = (kind, word) => until(`a run with ${word}`, () => from(kind).at(-1)?.messages.at(-1).text.includes(word));
+
+// The next request the session makes after `before` of them.
+const next = (kind, before) => until(`a run of the ${kind}`, () => from(kind)[before]);
+
+// Nothing goes on, and every item is out of the mailbox.
+const quiet = id => until(`${id} is idle with an empty mailbox`, async () => {
+  const { open, state } = await view(id);
+  return open && ["idle", "failed"].includes(state) && !mailbox.read(stateDir, id).items.length;
 });
 
 // The model's answer to the typed prompt is on its way back to the session.
-async function prompt(id, kind, word) {
+async function prompt(id, word) {
   await type(id, word);
-  return until(`the prompt ${word}`, () => from(kind).find(request => request.answered && request.messages.at(-1).text.includes(word)));
+  return until(`the prompt ${word}`, () => requests.find(request => request.answered && request.messages.at(-1).text.includes(word)));
 }
 
 // The conversation as the model is given it at the session's next prompt.
-async function conversation(id, kind, word) {
+let looks = 0;
+async function conversation(id, word = `look-${++looks}`) {
   await quiet(id);
-  const request = await prompt(id, kind, word);
+  const request = await prompt(id, word);
   await quiet(id);
   return request;
 }
 
+// The coordinator starts a thread, by its tool.
+async function begin(C, title, instruction) {
+  await quiet(C);
+  await tool(C, "thread_start", { title, instruction });
+  return (await until(`${title} runs`, async () => (await sessions()).find(session => session.title === title && session.open))).id;
+}
+
+// What the coordinator was told of a thread that stopped.
+const told = async (C, id) => items(await conversation(C)).filter(item => item.startsWith(`<thread id="${id}"`)).map(item => item.match(/ state="(\w+)"/)[1]);
+
 async function start() {
   rmSync(root, { recursive: true, force: true });
   mkdirSync(folder, { recursive: true });
-  mkdirSync(agentDir);
+  mkdirSync(join(agentDir, "extensions"), { recursive: true });
   await new Promise(done => server.listen(0, "127.0.0.1", done));
   writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { script: {
     baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "none",
     models: [{ id: "script", name: "script", cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
   } } }));
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify({
-    defaultProvider: "script", defaultModel: "script", packages: [repo], compaction: { enabled: true, reserveTokens: 1000, keepRecentTokens: 1 },
+    defaultProvider: "script", defaultModel: "script", compaction: { enabled: true, reserveTokens: 1000, keepRecentTokens: 1 },
+    packages: [repo, join(repo, "..", "pi-background"), join(repo, "..", "pi-subagents")],
   }));
-  await hc("run", "--bg", "--json", "--no-parent", "--cwd", folder, "--", "env", `PROJECTS_STATE_DIR=${stateDir}`, "NO_PROXY=127.0.0.1", "pi");
-  const plain = await until("pi is a session", async () => (await client.list({ stateDir }, io)).sessions.find(session => session.state === "running"));
-  await type(plain.id, "/projects new Check");
-  await until("the session is a project", async () => (await view(plain.id)).kind === "coordinator");
-  await conversation(plain.id, "coordinator", "hello");
-  const worker = await client.createThread({ stateDir, coordinator: plain.id, title: "Worker" }, io);
-  expect(!worker.error, `the thread starts: ${worker.error}`);
-  await quiet(worker.id);
-  return { C: plain.id, W: worker.id };
+  writeFileSync(join(agentDir, "extensions", "ask.ts"), 'export default pi => pi.registerCommand("ask", { handler: (_args, ctx) => ctx.ui.confirm("Sure?", "Really?") });');
+  // Sessions get only the PATH and pi's folders from the first one, so the settings for all of them are in a pi of our own on that PATH.
+  mkdirSync(join(root, "bin"));
+  const { stdout: pi } = await run("sh", ["-c", "command -v pi"]);
+  writeFileSync(join(root, "bin", "pi"), `#!/bin/sh\nexport PI_OFFLINE=1 PI_SKIP_VERSION_CHECK=1 PI_BACKGROUND_AFTER=2\nexec ${pi.trim()} "$@"\n`, { mode: 0o755 });
+  const env = { PROJECTS_STATE_DIR: stateDir, PI_CODING_AGENT_DIR: agentDir, PATH: `${join(root, "bin")}:${process.env.PATH}` };
+  await hc("run", "--bg", "--json", "--no-parent", "--cwd", folder, "--", "env", ...Object.entries(env).map(pair => pair.join("=")), "pi");
+  const { id: C } = await until("pi is a session", async () => (await sessions()).find(session => session.state === "idle"));
+  await type(C, "/projects new Check");
+  await until("the session is a project", async () => (await view(C)).kind === "coordinator");
+  await conversation(C, "hello");
+  const { id: W, error } = await call("createThread", { id: C, title: "Worker" });
+  expect(!error, `the thread starts: ${error}`);
+  await quiet(W);
+  return { C, W };
 }
 
 const cases = {
   async idle({ W }) {
-    const count = from("thread").length, sent = Date.now();
-    await send(W, "idle-1");
-    const request = await next("thread", count);
+    const before = from("thread").length, sent = Date.now();
+    await script(W, "idle-1");
+    const request = await next("thread", before);
     expect(startedBy("thread", "idle-1") === 1, "the run starts with the message");
     expect(request.asked - sent < 1000, `the mail is noticed within a second, not ${request.asked - sent} ms`);
-    expect(holds(await conversation(W, "thread", "after-idle"), "message", "idle-1") === 1, "the message is in the conversation once");
+    expect(count(await conversation(W), "message", "idle-1") === 1, "the message is in the conversation once");
   },
 
   async draft({ W }) {
-    const count = from("thread").length;
-    await press(W, "d", "r", "a", "f", "t");
-    await send(W, "draft-1");
-    await next("thread", count);
+    const before = from("thread").length;
+    await press(W, ..."draft");
+    await script(W, "draft-1");
+    await next("thread", before);
     await quiet(W);
     expect((await screen(W)).includes("draft"), "the draft is still in the input box");
-    await press(W, ..."draft".split("").map(() => "backspace"));
+    await press(W, ...[..."draft"].map(() => "backspace"));
   },
 
   async working({ W }) {
-    await prompt(W, "thread", "SLEEP 4");
-    await send(W, "working-1");
-    const { messages } = await conversation(W, "thread", "after-working");
+    model.delay = 2;
+    await type(W, 'CALL bash {"command":"sleep 1"}');
+    await given("thread", "sleep 1");
+    await script(W, "working-1");
+    model.delay = 0;
+    const { messages } = await conversation(W);
     const result = messages.findLastIndex(message => message.role === "tool"), mail = messages.findIndex(message => message.text.includes("working-1"));
-    expect(holds({ messages }, "message", "working-1") === 1, "the message is in the conversation once");
+    expect(count({ messages }, "message", "working-1") === 1, "the message is in the conversation once");
     expect(mail === result + 1, "the message comes right after the running tool's result");
   },
 
   async order({ W }) {
-    await send(W, "order-1");
-    await send(W, "order-2");
-    const { messages } = await conversation(W, "thread", "after-order");
-    const first = messages.findIndex(message => message.text.includes("order-1")), second = messages.findIndex(message => message.text.includes("order-2"));
-    expect(holds({ messages }, "message", "order-1") === 1 && holds({ messages }, "message", "order-2") === 1, "each message is in the conversation once");
+    await script(W, "order-1");
+    await script(W, "order-2");
+    const { messages } = await conversation(W), [first, second] = ["order-1", "order-2"].map(word => messages.findIndex(message => message.text.includes(word)));
+    expect(count({ messages }, "message", "order-1") === 1 && count({ messages }, "message", "order-2") === 1, "each message is in the conversation once");
     expect(first < second, "the messages are in the order sent");
   },
 
   async esc({ W }) {
-    await prompt(W, "thread", "SLEEP 20");
-    await send(W, "esc-1");
-    let count = from("thread").length;
+    await quiet(W);
+    model.delay = 5;
+    let before = from("thread").length;
+    await type(W, "esc-0");
+    await next("thread", before);
+    await script(W, "esc-1");
     await press(W, "esc");
-    await next("thread", count);
+    model.delay = 0;
+    await next("thread", before + 1);
     await quiet(W);
     expect(startedBy("thread", "esc-1") === 1, "after Esc, the waiting message starts one run");
 
     model.delay = 5;
-    count = from("thread").length;
-    await send(W, "esc-2");
-    await next("thread", count);
+    before = from("thread").length;
+    await script(W, "esc-2");
+    await next("thread", before);
     await press(W, "esc");
     model.delay = 0;
     await quiet(W);
     await pause(2);
-    expect(from("thread").length === count + 1, "Esc on the run a message started stops it for good");
-    const request = await conversation(W, "thread", "after-esc");
-    expect(holds(request, "message", "esc-1") === 1 && holds(request, "message", "esc-2") === 1, "each message is in the conversation once");
+    expect(from("thread").length === before + 1, "Esc on the run a message started stops it for good");
+    const request = await conversation(W);
+    expect(count(request, "message", "esc-1") === 1 && count(request, "message", "esc-2") === 1, "each message is in the conversation once");
   },
 
   async killed({ W }) {
-    await prompt(W, "thread", "SLEEP 20");
-    await send(W, "killed-1");
-    const { pid } = JSON.parse(await hc("get", await terminal(W), "--json")), count = from("thread").length;
-    process.kill(pid, "SIGKILL");
-    await until("the session is stopped", async () => (await view(W)).state === "stopped");
-    expect((await view(W)).waiting === 1, "the message still waits");
-    await client.open({ stateDir, id: W }, io);
-    await next("thread", count);
-    expect(holds(await conversation(W, "thread", "after-killed"), "message", "killed-1") === 1, "the message is in the conversation once");
+    await quiet(W);
+    model.delay = 8;
+    await type(W, "killed-0");
+    await given("thread", "killed-0");
+    await script(W, "killed-1");
+    process.kill(await pid(W), "SIGKILL");
+    model.delay = 0;
+    await until("the session failed", async () => (await view(W)).state === "failed");
+    expect((await view(W)).unread === 1, "the message still waits");
+    const before = from("thread").length;
+    await call("open", { id: W });
+    await next("thread", before);
+    expect(count(await conversation(W), "message", "killed-1") === 1, "the message is in the conversation once");
     expect(startedBy("thread", "killed-1") === 1, "the opened session starts one run with the message");
   },
 
-  async copy({ C, W }) {
-    let count = from("coordinator").length;
-    await send(W, "copy-1");
+  async along({ C, W }) {
+    await quiet(C);
+    let before = from("coordinator").length;
+    await phone(W, "along-1");
     await quiet(W);
     await quiet(C);
-    expect(from("coordinator").length === count, "a copy starts no run");
+    expect(from("coordinator").length === before, "what others say starts no run");
 
-    await prompt(C, "coordinator", "SLEEP 4");
-    await send(W, "copy-2");
+    model.delay = 3;
+    await type(C, "along-0");
+    await next("coordinator", before);
+    await phone(W, "along-2");
+    model.delay = 0;
     await quiet(W);
     await quiet(C);
-    expect(from("coordinator").length === count + 2, "a copy adds no step to a working coordinator");
-    const request = await conversation(C, "coordinator", "after-copy");
-    expect(holds(request, "copy", "copy-1") === 1 && holds(request, "copy", "copy-2") === 1, "each copy is in the conversation once");
+    before += 1;
+    expect(from("coordinator").length === before, "it adds no step to a working coordinator");
+    const request = await conversation(C);
+    for (const word of ["along-1\n</attached>", "along-2\n</attached>"]) expect(items(request).filter(item => along(item) && item.includes(word)).length === 1, `the coordinator reads ${word} along once`);
+    await clear();
   },
 
   async opened({ C, W }) {
-    await client.close({ stateDir, id: C }, io);
-    const count = from("coordinator").length;
-    await send(W, "opened-1");
-    await send(W, "opened-2");
+    await call("close", { id: C });
+    const before = from("coordinator").length;
+    await phone(W, "opened-1");
     await quiet(W);
-    await client.open({ stateDir, id: C }, io);
+    await call("close", { id: W });
+    await call("open", { id: C });
     await quiet(C);
-    expect(from("coordinator").length === count, "copies that waited for a closed coordinator start no run");
-    const request = await conversation(C, "coordinator", "after-opened");
-    expect(holds(request, "copy", "opened-1") === 1 && holds(request, "copy", "opened-2") === 1, "each copy is in the conversation once");
+    expect(from("coordinator").length === before, "opening a project starts no run");
+    expect((await view(W)).state === "closed", "opening a project opens no thread");
+    const request = await conversation(C);
+    expect(items(request).filter(item => along(item) && item.includes("opened-1\n</attached>")).length === 1, "what was said meanwhile comes once, as a copy");
+    await call("open", { id: W });
+    await clear();
   },
 
   async typed({ C, W }) {
-    await conversation(W, "thread", "typed-1");
-    const request = await conversation(C, "coordinator", "after-typed");
-    expect(holds(request, "copy", "typed-1") === 2, "the coordinator has a copy of the prompt and of the answer");
-    expect(holds(request, "typed", "after-typed") === 1, "the user's own prompt carries its id");
+    await conversation(W, "typed-1");
+    const request = await conversation(C, "after-typed"), seen = items(request).filter(item => along(item) && item.includes("typed-1"));
+    expect(seen.length === 2, "the coordinator reads the prompt and the answer along");
+    expect(count(request, "typed", "after-typed") === 1, "the user's own prompt carries its id");
   },
 
   async compact({ W }) {
@@ -247,28 +301,36 @@ const cases = {
   },
 
   async compactWhileWorking({ W }) {
-    await prompt(W, "thread", "SLEEP 20");
-    await send(W, "busy-1");
+    await quiet(W);
+    model.delay = 4;
+    await type(W, "busy-0");
+    await given("thread", "busy-0");
+    await script(W, "busy-1");
     await type(W, "/compact");
-    await conversation(W, "thread", "after-busy");
+    model.delay = 0;
+    await conversation(W);
     expect(startedBy("thread", "busy-1") === 1, "the waiting message starts one run");
   },
 
   async fresh({ W }) {
-    await prompt(W, "thread", "SLEEP 20");
-    await send(W, "fresh-1");
-    const count = from("thread").length;
+    await quiet(W);
+    model.delay = 4;
+    await type(W, "fresh-0");
+    await given("thread", "fresh-0");
+    await script(W, "fresh-1");
+    const before = from("thread").length;
     await press(W, ..."/new", "enter");
-    const request = await next("thread", count);
-    expect(request.messages.every(message => !message.text.includes("SLEEP 20")), "the message is answered in the new conversation");
-    expect(holds(await conversation(W, "thread", "after-fresh"), "message", "fresh-1") === 1, "the message is in the new conversation once");
+    model.delay = 0;
+    const request = await next("thread", before);
+    expect(request.messages.every(message => !message.text.includes("fresh-0")), "the message is answered in the new conversation");
+    expect(count(await conversation(W), "message", "fresh-1") === 1, "the message is in the new conversation once");
     expect(startedBy("thread", "fresh-1") === 1, "the message starts one run");
   },
 
   async tree({ W }) {
-    await conversation(W, "thread", "tree-one");
-    await conversation(W, "thread", "tree-two");
-    const summaries = from("summary").length, count = from("thread").length;
+    await conversation(W, "tree-one");
+    await conversation(W, "tree-two");
+    const summaries = from("summary").length, before = from("thread").length;
     await type(W, "/tree");
     await pause(1);
     await press(W, "up", "up");
@@ -279,45 +341,44 @@ const cases = {
     model.delay = 4;
     await press(W, "enter");
     const summarizing = await next("summary", summaries);
-    await send(W, "tree-1");
+    await script(W, "tree-1");
     model.delay = 0;
-    const request = await next("thread", count);
+    const request = await next("thread", before);
     expect(request.asked >= summarizing.answered, "the run starts after the move in the tree");
     expect(startedBy("thread", "tree-1") === 1, "the message starts one run");
   },
 
   async between({ C, W }) {
-    await quiet(C);
-    await type(C, 'DO thread_start {"title":"Peer","instruction":"between-1"}');
-    const peer = await until("the coordinator's thread runs", async () => (await client.list({ stateDir }, io)).sessions.find(session => session.title === "Peer" && session.state === "running"));
-    await quiet(peer.id);
-    await type(peer.id, `DO message_send {"to":"${W}","text":"between-2"}`);
+    const peer = await begin(C, "Peer", "between-1");
+    await quiet(peer);
+    await tool(peer, "message_send", { to: W, text: "between-2" });
+    await until("the thread gets it", () => startedBy("thread", "between-2") === 1);
     await quiet(W);
-    await type(W, 'DO message_send {"to":"coordinator","text":"between-3"}');
-    await until("the coordinator answers the thread's message", () => startedBy("coordinator", "between-3") === 1);
-    const worker = await conversation(W, "thread", "after-between"), coordinator = await conversation(C, "coordinator", "after-between");
-    expect(startedBy("thread", "between-1") === 1 && startedBy("thread", "between-2") === 1, "each message between sessions starts one run");
-    expect(holds(worker, `message id="[^"]+" from="${peer.id}" from-title="Peer"`, "between-2") === 1, "a message gives its sender's address and title");
-    expect(holds(coordinator, `message id="[^"]+" from="${W}" from-title="Worker"`, "between-3") === 1, "the coordinator has the thread's message once");
-    expect(holds(coordinator, `copy id="[^"]+" from="${peer.id}" from-title="Peer" to="${W}" to-title="Worker"`, "between-2") === 1, "the coordinator has a copy of what its threads say to each other");
-    expect(holds(coordinator, 'copy id="[^"]+" from="coordinator"', "between-1") === 0, "the coordinator has no copy of its own mail");
+    await tool(W, "message_send", { to: "coordinator", text: "between-3" });
+    await until("the coordinator gets it", () => startedBy("coordinator", "between-3") === 1);
+    const worker = await conversation(W), coordinator = await conversation(C), sender = id => `message id="[^"]+" from="${id}" from_title="[^"]+"`;
+    expect(startedBy("thread", "between-1") === 1, "a thread starts with its instruction");
+    expect(count(worker, sender(peer), "between-2") === 1, "a message gives its sender's id and title");
+    expect(count(coordinator, sender(W), "between-3") === 1, "the coordinator has the thread's message once");
+    expect(count(coordinator, `${sender(peer)} to="${W}" to_title="[^"]+"`, "between-2") === 1, "the coordinator gets a copy of what its threads say to each other");
+    expect(items(coordinator).every(item => !item.includes('from="coordinator"')), "the coordinator gets no copies of its own mail");
   },
 
   async attach({ C, W }) {
-    const typed = items(await conversation(C, "coordinator", "attach-1")).find(item => item.startsWith("<typed") && item.includes("attach-1"));
-    const [, id] = typed.match(/id="([^"]+)"/);
-    await type(C, `DO message_send {"to":"${W}","text":"attach-2","attach":["${id}"]}`);
-    await until("the thread answers the coordinator's message", () => startedBy("thread", "attach-2") === 1);
-    const mail = items(await conversation(W, "thread", "after-attach")).find(item => item.includes("attach-2"));
+    const typed = items(await conversation(C, "attach-1")).find(item => item.startsWith("<typed") && item.includes("attach-1")), [, id] = typed.match(/id="([^"]+)"/);
+    await tool(C, "message_send", { to: W, text: "attach-2", attach: [id] });
+    await until("the thread gets it", () => startedBy("thread", "attach-2") === 1);
+    const mail = items(await conversation(W)).find(item => item.includes("attach-2"));
     expect(mail.includes(`<attached from="user" id="${id}">\nattach-1\n</attached>`), "the message carries the user's own words, by their id");
   },
 
   async reply({ W }) {
-    await quiet(W);
-    await type(W, 'DO message_send {"to":"user","text":"reply-1"}');
-    const { messages } = await client.collect({ stateDir, wait: 30 });
-    expect(messages.length === 1 && messages[0].text === "reply-1", "the user collects the agent's message");
-    await client.collect({ stateDir, taken: [messages[0].id] });
+    await phone(W, "reply-1");
+    const { messages } = await call("collect", { wait: 30 });
+    expect(messages.some(message => message.text === "heard: reply-1"), "the phone collects what the agent says in its chat");
+    await tool(W, "message_send", { to: "user", text: "reply-2" });
+    expect(forUser("reply-2").length === 0, "an agent cannot send the user mail");
+    await clear();
   },
 
   async name({ W }) {
@@ -325,20 +386,257 @@ const cases = {
     await until("the title is the name given in pi", async () => (await view(W)).title === "Renamed");
     expect((await view(W)).titleSource === "user", "a name given in pi counts as the user's");
   },
+
+  async answers({ C }) {
+    const silent = await begin(C, "Silent", "silent-1");
+    await quiet(silent);
+    expect(String(await told(C, silent)) === "idle", "it is told the last words of a thread that did not report");
+    const waits = await begin(C, "Waits", "SLEEP 5");
+    await until("its command goes on in the background", async () => (await view(waits)).running.length);
+    await pause(1);
+    expect(String(await told(C, waits)) === "", "it is not told while the thread waits for a command");
+    await quiet(waits);
+    expect(String(await told(C, waits)) === "idle", "it is told when the command is over");
+    const reports = await begin(C, "Reports", 'CALL message_send {"to":"coordinator","text":"report-1"}');
+    await quiet(reports);
+    expect(String(await told(C, reports)) === "idle" && startedBy("coordinator", "report-1") === 1, "it is told how a thread ends that sent it a message before");
+  },
+
+  async asks({ C, W }) {
+    await quiet(W);
+    const asker = await begin(C, "Asker", `CALL message_send ${JSON.stringify({ to: W, text: "SLEEP 5" })}`);
+    await until("the other one works", async () => (await view(W)).running.length);
+    expect(String(await told(C, asker)) === "", "a thread that waits for another one is not done");
+    await quiet(W);
+    await quiet(asker);
+    expect(String(await told(C, asker)) === "idle", "the coordinator is told once, when nothing can come any more");
+  },
+
+  async subagent({ C }) {
+    const id = await begin(C, "Delegates", 'CALL subagent_start {"title":"Look","instruction":"SLEEP 1"}');
+    await until("its subagent works", async () => (await view(id)).running.length);
+    expect(String(await told(C, id)) === "", "a thread that waits for a subagent is not done");
+    await quiet(id);
+    expect(String(await told(C, id)) === "idle", "the coordinator is told when the subagent is over");
+    expect(count(await conversation(id), "subagent", "ok") === 1, "the thread has the subagent's last words once");
+  },
+
+  async fails({ C }) {
+    const id = await begin(C, "Broken", "FAIL");
+    await quiet(id);
+    expect(String(await told(C, id)) === "failed" && (await view(id)).state === "failed", "the coordinator is told that it failed");
+    await script(id, "go-on");
+    await quiet(id);
+    expect((await view(id)).state === "idle", "it goes on when it gets a message");
+    await clear();
+    await type(C, "FAIL");
+    await until("the user is told", () => forUser("failed: ").length === 1);
+    await clear();
+  },
+
+  async limit({ C }) {
+    const ids = [];
+    for (const title of ["One", "Two", "Three"]) ids.push(await begin(C, title, `limit-${title}`));
+    for (const id of [...ids, C]) await quiet(id);
+    await clear();
+    model.down = true;
+    const before = from("coordinator").length;
+    for (const id of ids) await script(id, "limit-go");
+    await until("every thread failed", async () => (await sessions()).filter(({ id, state }) => ids.includes(id) && state === "failed").length === ids.length);
+    await quiet(C);
+    await pause(3);
+    expect(from("coordinator").length === before + 1 && forUser("failed: ").length === 1, "threads that fail do not wake a coordinator that failed itself, and the user is told once");
+    model.down = false;
+    const after = await conversation(C);
+    expect(ids.every(id => items(after).some(item => item.startsWith(`<thread id="${id}"`) && item.includes('state="failed"'))), "it reads of each of them in its next turn");
+    await clear();
+  },
+
+  async crash({ C }) {
+    const id = await begin(C, "Crash", "crash-1");
+    await quiet(id);
+    await told(C, id);
+    model.delay = 5;
+    await script(id, "crash-2");
+    await given("thread", "crash-2");
+    process.kill(await pid(id), "SIGKILL");
+    model.delay = 0;
+    await given("coordinator", `<thread id="${id}" title="Crash" state="failed">`);
+    await script(id, "crash-3");
+    await quiet(id);
+    expect((await view(id)).state === "idle", "a message brings it back");
+    await call("close", { id });
+    expect((await view(id)).state === "closed", "closed by the user is closed, not failed");
+  },
+
+  async dialog({ C, W }) {
+    await quiet(W);
+    await type(W, "/ask");
+    await given("coordinator", `<thread id="${W}"`);
+    expect((await view(W)).state === "blocked", "the thread is blocked");
+    expect((await told(C, W)).at(-1) === "blocked", "the coordinator is told once");
+    await press(W, "esc");
+    await quiet(W);
+  },
+
+  async stopped({ C }) {
+    model.delay = 5;
+    const id = await begin(C, "Taken", "taken-1");
+    await given("thread", "taken-1");
+    const before = from("coordinator").length;
+    await press(id, "esc");
+    model.delay = 0;
+    await quiet(id);
+    await quiet(C);
+    expect(from("coordinator").length <= before + 1 && String(await told(C, id)) === "stopped", "the coordinator gets a copy that says the user stopped it, and is not woken");
+    await type(id, "taken-2");
+    await quiet(id);
+    expect(String(await told(C, id)) === "stopped,idle", "it is told once the thread ends a turn by itself");
+  },
+
+  async closedWhileAsked({ C }) {
+    await quiet(C);
+    model.delay = 5;
+    const id = await begin(C, "Closed", "closed-1");
+    await given("thread", "closed-1");
+    await call("close", { id });
+    model.delay = 0;
+    expect(String(await told(C, id)) === "closed", "who asked is told that the user closed it");
+  },
+
+  async shared({ C }) {
+    const id = await begin(C, "Shared", "SLEEP 1");
+    await type(id, "also-webp");
+    await quiet(id);
+    expect(String(await told(C, id)) === "idle", "the coordinator is told once");
+    await type(id, "thanks");
+    await quiet(id);
+    const request = await conversation(C);
+    expect(items(request).filter(item => item.startsWith(`<thread id="${id}"`)).length === 1 && items(request).some(item => along(item) && item.includes("thanks")), "a chat with the user is only read along");
+    await call("resolve", { id });
+    const refused = await script(id, "tick").then(() => false, error => /resolved/.test(error.message));
+    await phone(id, "one more thing");
+    expect(refused && !(await view(id)).resolved, "a script cannot reopen a resolved thread, the user can");
+    await quiet(id);
+    await clear();
+  },
+
+  async phone({ C, W }) {
+    await quiet(W);
+    await phone(W, "phone-1");
+    const mail = items(await conversation(W)).find(item => item.includes("phone-1"));
+    expect(/^<message id="([^"]+)" from="Phone">\n<attached from="user" id="\1">\nphone-1\n<\/attached>\n<\/message>$/.test(mail), `the thread reads who sent it and what the user said: ${mail}`);
+    expect(forUser("heard: phone-1").length === 1, "the thread's last words wait for the user, once");
+    await phone(W, "SLEEP 2");
+    await quiet(W);
+    expect(userMail().length === 2, "a command in between changes nothing");
+
+    await phone(C, "phone-words", "phone-own");
+    const said = items(await conversation(C)).find(item => item.includes("phone-own")), [, id] = said.match(/id="([^"]+)"/);
+    expect(said.includes("phone-words\n</attached>\nphone-own"), "the user's words and the program's are apart");
+    await tool(C, "message_send", { to: W, text: "passed-on", attach: [id] });
+    await until("the thread gets it", () => startedBy("thread", "passed-on") === 1);
+    const passed = items(await conversation(W)).find(item => item.includes("passed-on"));
+    expect(passed.includes("phone-words\n</attached>") && !passed.includes("phone-own"), "the coordinator passes on only the user's words");
+    await clear();
+  },
+
+  async phoneOpens({ C, W }) {
+    await quiet(C);
+    await call("close", { id: C });
+    await script(C, "tick-closed");
+    expect((await view(C)).state === "closed", "a script's text waits for a closed coordinator");
+    await phone(C, "anyone-there");
+    await until("the user gets an answer", () => forUser("anyone-there").length === 1);
+    await call("open", { id: W });
+    await clear();
+  },
+
+  async phoneCrash({ C, W }) {
+    await quiet(C);
+    model.delay = 5;
+    await phone(C, "lost-1");
+    await given("coordinator", "lost-1");
+    process.kill(await pid(C), "SIGKILL");
+    model.delay = 0;
+    await until("the user is told", async () => await sessions() && forUser("failed: ").length === 1);
+    await call("open", { id: C });
+    await quiet(C);
+    await call("open", { id: W });
+    await clear();
+  },
+
+  async server({ C }) {
+    const url = "http://127.0.0.1:8766", up = () => fetch(url).then(response => response.ok, () => false);
+    const id = await begin(C, "Server", 'CALL job_start {"command":"python3 -u -m http.server 8766 --bind 127.0.0.1"}');
+    await quiet(id);
+    expect(await up() && String(await told(C, id)) === "idle" && (await view(id)).running.length === 1, "the thread is done and its server runs");
+    await tool(C, "thread_resolve", { id });
+    await until("it is refused", () => results("still runs job-1").length);
+    await quiet(C);
+    await tool(C, "thread_stop", { id });
+    await until("the server is gone", async () => !await up());
+    await quiet(C);
+    await tool(C, "thread_resolve", { id });
+    await until("it is resolved", async () => (await view(id)).state === "resolved");
+  },
+
+  async reading({ C }) {
+    const id = await begin(C, "Read", "reading-1"), runs = () => from("thread").length;
+    const resolve = async () => {
+      await quiet(C);
+      await tool(C, "thread_resolve", { id });
+      await until("it is resolved", async () => (await view(id)).resolved);
+      await quiet(C);
+    };
+    await until("the thread answered", async () => (await view(id)).state === "idle");
+    await call("shown", { from: "PC", id, shown: true });
+    await resolve();
+    expect((await view(id)).open, "a thread that is shown stays open when it is resolved");
+    await type(id, "reading-2");
+    await until("typing reopens it", async () => !(await view(id)).resolved);
+    await quiet(id);
+    expect(items(await conversation(C)).some(item => along(item) && item.includes("reading-2")), "the coordinator reads that along");
+    await tool(C, "thread_read", { id });
+    await quiet(C);
+    expect(results("user: reading-2").length, "the coordinator can read a thread the user typed in");
+    await resolve();
+    await call("shown", { from: "PC", id, shown: false });
+    expect(!(await view(id)).open, "it closes when it is no longer shown");
+    const before = runs();
+    await call("open", { id });
+    await until("it is open again", async () => (await view(id)).open && (await view(id)).state === "resolved");
+    await pause(3);
+    expect(runs() === before && (await view(id)).resolved, "opening it to read it starts nothing");
+    await call("close", { id });
+  },
+
+  async jobAndMail({ W }) {
+    for (const wait of [2, 2.96, 3, 3.04, 3.1]) {
+      const word = `both-${wait}`, jobs = request => items(request).filter(item => item.startsWith("<job ")).length, had = jobs(await conversation(W));
+      const asked = await prompt(W, "SLEEP 3");
+      await pause(wait - (Date.now() - asked.answered) / 1000);
+      await script(W, word);
+      await until("the job is over", async () => !(await view(W)).running.length);
+      const request = await conversation(W);
+      expect(jobs(request) - had === 1, `${word}: the job's result is in the conversation once, not ${jobs(request) - had} times`);
+      expect(count(request, "message", `${word}\n`) === 1, `${word}: the message is in the conversation once`);
+    }
+  },
 };
 
 // A message that arrives while pi compacts waits, and starts one run when the compaction is over.
 async function compaction(W, word, summary) {
   await quiet(W);
-  const summaries = from("summary").length, count = from("thread").length;
+  const summaries = from("summary").length, before = from("thread").length;
   Object.assign(model, { delay: 4, summary });
   await type(W, "/compact");
   const summarizing = await next("summary", summaries);
-  await send(W, word);
+  await script(W, word);
   model.delay = 0;
-  const request = await next("thread", count);
+  const request = await next("thread", before);
   expect(request.asked >= summarizing.answered, "the run starts after the compaction");
-  expect(holds(await conversation(W, "thread", `after-${word}`), "message", word) === 1, "the message is in the conversation once");
+  expect(count(await conversation(W), "message", word) === 1, "the message is in the conversation once");
   expect(startedBy("thread", word) === 1, "the message starts one run");
 }
 
@@ -348,10 +646,10 @@ if (unknown.length) throw new Error(`no case ${unknown.join(", ")}; there are ${
 
 let failed = 0;
 try {
-  const sessions = await start();
+  const main = await start();
   for (const name of chosen.length ? chosen : Object.keys(cases)) {
     try {
-      await cases[name](sessions);
+      await cases[name](main);
       console.log(`ok      ${name}`);
     } catch (error) {
       failed += 1;

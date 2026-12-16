@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const files = folder => readdirSync(join(root, folder)).map(name => join(folder, name));
+const files = folder => readdirSync(join(root, folder), { recursive: true }).filter(name => /\.(mjs|js|ts)$/.test(name)).map(name => join(folder, name));
 
 // The folder of every file a file imports from this repository.
 function uses(file) {
@@ -23,7 +23,12 @@ test("pi uses core and itself; control uses core and the adapter", () => {
   assert.deepEqual(uses("control.mjs"), ["core", "pi"]);
 });
 
-test("only the herdr folder runs hc, and core never names pi", () => {
+test("what runs in the herdr app uses only itself; its installer also core and herdr", () => {
+  for (const file of files("app/mod")) assert.deepEqual(uses(file).filter(folder => folder !== "app"), [], file);
+  assert.deepEqual(uses("app/install.mjs"), ["core", "herdr"]);
+});
+
+test("core, pi and control run no command themselves, and core never names pi", () => {
   for (const file of [...files("core"), ...files("pi"), "control.mjs"]) assert.doesNotMatch(readFileSync(join(root, file), "utf8"), /child_process/, file);
   for (const file of [...files("core"), ...files("herdr")]) assert.doesNotMatch(readFileSync(join(root, file), "utf8"), /\bpi\b/, file);
 });

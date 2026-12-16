@@ -1,11 +1,10 @@
-import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as agent from "../core/agent.mjs";
 import * as client from "../core/client.mjs";
 import * as extension from "../core/extension.mjs";
-import { readRecord, writeRecord } from "../core/state.mjs";
+import { claim, readActivity, readRecord, writeActivity, writeRecord } from "../core/state.mjs";
 import { control } from "../herdr/terminals.mjs";
 
 export const DEAD = 2 ** 31 - 1, ME = process.pid, OTHER = process.ppid;
@@ -33,7 +32,7 @@ function fakeHc() {
       if (io.down) throw new Error(`hc ${verb}: no server`);
       if (verb === "ls") {
         const [[key, value]] = Object.entries(labels([args[args.indexOf("--label") + 1]]));
-        return { terminals: rows.filter(row => row.state === "live" && row.labels[key] === value).map(({ address, state }) => ({ address, state })) };
+        return { terminals: rows.filter(row => (row.state === "live" || args.includes("--all")) && row.labels[key] === value).map(({ address, state, reason }) => ({ address, state, reason })) };
       }
       if (verb === "get") return structuredClone(find(args[1]));
       if (verb === "label") {
@@ -51,7 +50,7 @@ function fakeHc() {
       }
       if (verb === "exec") return { code: io.missing === args.at(-1) ? 1 : 0 };
       if (verb === "kill") {
-        find(args[1]).state = "finished";
+        Object.assign(find(args[1]), { state: "finished", reason: "killed" });
         return structuredClone(find(args[1]));
       }
       throw new Error(`unexpected hc ${verb}`);
@@ -70,14 +69,15 @@ export function fixture(t) {
     start: ({ model, thinking }) => ["tool", ...[model, thinking].filter(Boolean)],
     resume: conversation => conversation?.saved ? ["tool", "--resume", conversation.id] : undefined,
     remove: conversation => removed.push(conversation.id),
+    read: conversation => ({ text: `what was said in ${conversation.id}`, file: `/talks/${conversation.id}` }),
   };
   const save = (fields = {}) => writeRecord(stateDir, {
-    version: 4, id: randomUUID(), kind: "plain", title: "Session", titleSource: "user", folder,
+    id: claim(stateDir, fields.kind === "thread" ? "thread" : "session"), kind: "plain", title: "Session", titleSource: "user", folder,
     resolved: false, rank: 1, created: new Date().toISOString(), ...fields,
   });
   const project = (fields = {}) => {
-    const id = randomUUID();
-    return save({ id, kind: "coordinator", project: id, title: "Project", ...fields });
+    const record = save({ kind: "coordinator", title: "Project", ...fields });
+    return writeRecord(stateDir, { ...record, project: record.id });
   };
   const thread = (coordinator, title, fields = {}) => save({ kind: "thread", project: coordinator.id, title, ...fields });
   const descriptor = control(stateDir);
@@ -86,14 +86,20 @@ export function fixture(t) {
   const started = id => ({ ...left(id), "projects.pid": `${ME}@${ME}` });
   const bound = (id, pid = ME) => ({ "projects.session": id, "projects.control": descriptor, "projects.pid": `${pid}@${ME}`, "projects.bound": "1" });
   // Each side of the contract, with this fixture's state folder and fake hc filled in.
-  const call = side => Object.fromEntries(Object.entries(side).map(([name, action]) => [name, (options = {}, last = io) => action({ stateDir, ...options }, last)]));
+  const call = side => Object.fromEntries(Object.entries(side).map(([name, action]) => [name, (options = {}, ...rest) => action({ stateDir, ...options }, ...(rest.length ? rest : [io]))]));
   const as = (id, tool, args) => agent.act({ stateDir, id, tool, args }, io);
   const enter = (terminal, conversation, extra = {}) => call(extension).enter({ folder, terminal: terminal.address, pid: ME, conversation: { id: conversation }, env: {}, ...extra });
+  // The session's agent sits in a terminal of its own.
+  const open = (record, status = "idle") => {
+    writeActivity(stateDir, record.id, { pid: ME });
+    return io.terminal(bound(record.id), status);
+  };
   const state = async id => (await client.list({ stateDir }, io)).sessions.find(view => view.id === id).state;
-  const record = id => readRecord(stateDir, id);
+  const record = id => readRecord(stateDir, id), activity = id => readActivity(stateDir, id);
+  const mail = id => extension.mail({ stateDir, id }).items;
   const runs = () => io.calls.filter(args => args[0] === "run");
   return {
-    stateDir, folder, io, removed, save, project, thread, waiting, left, started, bound, as, enter, state, record, runs,
+    stateDir, folder, io, removed, save, project, thread, waiting, left, started, bound, as, enter, open, state, record, activity, mail, runs,
     client: call(client), extension: call(extension),
   };
 }

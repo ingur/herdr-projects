@@ -1,0 +1,47 @@
+#!/bin/sh
+# A herdr window of its own with this checkout, next to the one you use. It has its own terminals, projects and settings.
+# pi starts with a copy of your settings and shares only your logins.
+# `dev/try-herdr stop` ends all of it at once, as a shutdown does. To throw it away after that: rm -rf .state/window
+set -eu
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+state="$repo/.state/window" pi="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}" herdr="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
+unset HC_SOCKET HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SCOPE
+export HC_SESSION=projects-dev HERDR_APP_ID=projects-dev DO_NOT_TRACK=1
+export HERDR_APP_HOME="$state/herdr" XDG_STATE_HOME="$state/state" PI_CODING_AGENT_DIR="$state/pi"
+unset PROJECTS_STATE_DIR
+
+if [ "${1-}" = stop ]; then
+  kill "$(cat "$state/window.pid")" 2>/dev/null || true
+  exec hc server stop
+fi
+
+if [ ! -d "$PI_CODING_AGENT_DIR" ]; then
+  mkdir -p "$PI_CODING_AGENT_DIR"
+  for file in "$pi"/*; do
+    case "${file##*/}" in
+      auth.json) ln -s "$file" "$PI_CODING_AGENT_DIR" ;;
+      git|sessions) ;;
+      *) cp -R "$file" "$PI_CODING_AGENT_DIR" ;;
+    esac
+  done
+fi
+node - "$PI_CODING_AGENT_DIR/settings.json" "$repo" "$repo/../pi-background" "$repo/../pi-subagents" <<'EOF'
+const { existsSync, readFileSync, realpathSync, writeFileSync } = require("node:fs"), [file, ...ours] = process.argv.slice(2);
+const settings = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {}, theirs = settings.packages ?? [];
+const other = each => !/(herdr-projects|pi-background|pi-subagents)$/.test(each.source ?? each);
+writeFileSync(file, JSON.stringify({ ...settings, packages: [...theirs.filter(other), ...ours.filter(existsSync).map(each => realpathSync(each))] }, null, 2));
+EOF
+
+if [ ! -d "$HERDR_APP_HOME" ]; then
+  mkdir -p "$HERDR_APP_HOME"
+  [ ! -f "$herdr/settings.json" ] || cp "$herdr/settings.json" "$HERDR_APP_HOME"
+  echo '{ "frame.welcomed": "skipped" }' > "$HERDR_APP_HOME/shared.json"
+fi
+# A core that is started here gives its terminals the folders above.
+hc server start >/dev/null
+herdr-app &
+echo $! > "$state/window.pid"
+until [ -f "$HERDR_APP_HOME/keys.json" ] && [ -f "$HERDR_APP_HOME/layouts/main.json" ]; do sleep 0.2; done
+node "$repo/app/install.mjs"
+herdr-app do layout.switch '{"name": "Projects"}' >/dev/null
+wait
