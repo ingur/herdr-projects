@@ -1,0 +1,18 @@
+{
+  "place": "none",
+  "overlay": { "width": 200, "height": 260 },
+  "palette": [
+    { "group": "Projects", "title": "New project", "command": "projects.new-project", "words": "create add space" },
+    { "group": "Projects", "title": "New thread", "command": "projects.new-thread", "words": "create add agent task" },
+    { "group": "Projects", "title": "Files", "command": "projects.files", "words": "show hide folder" },
+    { "group": "Projects", "title": "Changes", "command": "projects.changes", "words": "show hide git diff" },
+    { "group": "Projects", "title": "Rename thread", "command": "projects.rename:thread", "words": "title name" },
+    { "group": "Projects", "title": "Resolve thread", "command": "projects.resolve:thread", "words": "done finish archive" },
+    { "group": "Projects", "title": "Close thread", "command": "projects.close:thread", "words": "stop end" },
+    { "group": "Projects", "title": "Delete thread", "command": "projects.delete:thread", "words": "remove" },
+    { "group": "Projects", "title": "Rename project", "command": "projects.rename:project", "words": "title name" },
+    { "group": "Projects", "title": "Resolve project", "command": "projects.resolve:project", "words": "done finish archive" },
+    { "group": "Projects", "title": "Close project", "command": "projects.close:project", "words": "stop end" },
+    { "group": "Projects", "title": "Delete project", "command": "projects.delete:project", "words": "remove" }
+  ]
+}

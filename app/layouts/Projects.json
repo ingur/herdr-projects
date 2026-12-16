@@ -1,0 +1,153 @@
+{
+  "id": "root",
+  "type": "row",
+  "preview": "mods/projects/preview.svg",
+  "options": {
+    "pane_gaps": {
+      "kind": "choice",
+      "label": "Pane gaps",
+      "description": "Space between split panes.",
+      "default": "off",
+      "choices": [{ "value": "off", "label": "Off" }, { "value": "4", "label": "4" }, { "value": "8", "label": "8" }, { "value": "12", "label": "12" }],
+      "set": {
+        "4": {
+          "project-sheet": { "background": "chrome", "corners": null, "gap": 4, "divider": null },
+          "at-agents": { "gap": 4, "divider": null },
+          "at-coordinator": { "background": "background", "radius": 11, "border": { "width": 1, "color": "border" } },
+          "at-thread": { "background": "background", "radius": 11, "border": { "width": 1, "color": "border" } },
+          "at-terminal": { "background": "background", "radius": 11, "border": { "width": 1, "color": "border" } }
+        },
+        "8": {
+          "project-sheet": { "background": "chrome", "corners": null, "gap": 8, "divider": null },
+          "at-agents": { "gap": 8, "divider": null },
+          "at-coordinator": { "background": "background", "radius": 11, "border": { "width": 1, "color": "border" } },
+          "at-thread": { "background": "background", "radius": 11, "border": { "width": 1, "color": "border" } },
+          "at-terminal": { "background": "background", "radius": 11, "border": { "width": 1, "color": "border" } }
+        },
+        "12": {
+          "project-sheet": { "background": "chrome", "corners": null, "gap": 12, "divider": null },
+          "at-agents": { "gap": 12, "divider": null },
+          "at-coordinator": { "background": "background", "radius": 11, "border": { "width": 1, "color": "border" } },
+          "at-thread": { "background": "background", "radius": 11, "border": { "width": 1, "color": "border" } },
+          "at-terminal": { "background": "background", "radius": 11, "border": { "width": 1, "color": "border" } }
+        }
+      }
+    },
+    "sidebar_button": {
+      "kind": "choice",
+      "label": "Sidebar button",
+      "description": "What clicking the sidebar button does.",
+      "default": "rail",
+      "choices": [{ "value": "rail", "label": "Fold to rail" }, { "value": "hide", "label": "Hide" }]
+    },
+    "space_marks": {
+      "kind": "choice",
+      "label": "Project marks",
+      "description": "How projects are marked in the sidebar.",
+      "default": "color",
+      "choices": [{ "value": "color", "label": "Color" }, { "value": "letter", "label": "Letter" }]
+    }
+  },
+  "titlebar": "none",
+  "traffic_lights": [12, 16],
+  "background": "chrome",
+  "terminal_padding": [6, 18],
+  "terminal_menu": "projects",
+  "children": [
+    {
+      "id": "sidebar",
+      "type": "column",
+      "children": [
+        { "id": "sidebar-top", "type": "block", "content": { "mod": "sheet-side", "props": { "part": "top" } }, "size": { "px": 46 }, "window_drag": true },
+        { "id": "projects-title", "type": "block", "content": { "mod": "projects", "props": { "part": "title" } }, "size": { "px": 30 } },
+        { "id": "projects", "type": "block", "content": { "mod": "projects", "props": { "part": "list" } } },
+        { "id": "sidebar-footer", "type": "block", "content": { "mod": "sheet-side", "props": { "part": "foot" } }, "size": { "px": 32 } }
+      ],
+      "size": { "px": 268 },
+      "min": 44,
+      "max": 480,
+      "resizable": false
+    },
+    {
+      "id": "project",
+      "type": "column",
+      "children": [
+        { "id": "project-top", "type": "row", "children": [], "size": { "px": 8 } },
+        {
+          "id": "project-row",
+          "type": "row",
+          "children": [
+            { "id": "sheet-left-margin", "type": "row", "size": { "px": 8 }, "hidden": true, "children": [] },
+            {
+              "id": "project-sheet",
+              "type": "column",
+              "children": [
+                {
+                  "id": "at-agents",
+                  "type": "row",
+                  "children": [
+                    {
+                      "id": "at-coordinator",
+                      "type": "column",
+                      "min": 250,
+                      "children": [
+                        {
+                          "id": "at-coordinator-head",
+                          "type": "block",
+                          "content": { "mod": "projects", "props": { "part": "head", "place": "coordinator" } },
+                          "size": { "px": 38 },
+                          "window_drag": true
+                        }
+                      ],
+                      "border": { "width": 1, "color": "background" },
+                      "resizable": false
+                    },
+                    {
+                      "id": "at-thread",
+                      "type": "column",
+                      "min": 250,
+                      "children": [
+                        {
+                          "id": "at-thread-head",
+                          "type": "block",
+                          "content": { "mod": "projects", "props": { "part": "head", "place": "thread" } },
+                          "size": { "px": 38 },
+                          "window_drag": true
+                        }
+                      ],
+                      "border": { "width": 1, "color": "background" },
+                      "resizable": false,
+                      "hidden": true
+                    }
+                  ],
+                  "min": 40,
+                  "size": { "weight": 2 },
+                  "divider": { "width": 1, "color": "border" }
+                },
+                {
+                  "id": "at-terminal",
+                  "type": "column",
+                  "min": 40,
+                  "children": [
+                    { "id": "at-terminal-bar", "type": "block", "content": { "mod": "projects", "props": { "part": "bar" } }, "size": { "px": 38 } }
+                  ],
+                  "size": { "px": 40 },
+                  "border": { "width": 1, "color": "background" },
+                  "resizable": false
+                }
+              ],
+              "background": "background",
+              "corners": { "radii": [11, 11, 11, 11], "outside": "chrome" },
+              "divider": { "width": 1, "color": "border" }
+            },
+            { "id": "project-right", "type": "row", "children": [], "size": { "px": 8 } }
+          ],
+          "resizable": false
+        },
+        { "id": "project-bottom", "type": "row", "children": [], "size": { "px": 8 } }
+      ],
+      "resizable": false
+    },
+    { "id": "projects-keep", "type": "block", "size": { "px": 0 }, "content": { "mod": "projects", "props": { "part": "keep" } } }
+  ]
+}
