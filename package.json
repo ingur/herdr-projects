@@ -1,6 +1,6 @@
 {
   "name": "@ingur/herdr-projects",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Projects for pi in herdr",
   "type": "module",
   "license": "MIT",
