@@ -62,6 +62,39 @@ test("whoever asked is told once when a thread stops without an answer, with its
   assert.deepEqual(w.told(w.P), [[w.A.id, "idle", false]]);
 });
 
+test("asking for status during a job leaves the coordinator's answer for when the job finishes", async t => {
+  const w = world(t);
+  await w.ask(w.P, w.A);
+  w.runs(w.A, { name: "build", holds: true });
+  await w.end(w.A, { text: "Building" });
+  await w.f.extension.typed({ id: w.A.id, text: "Status?" });
+  w.begin(w.A);
+  await w.end(w.A, { text: "Still building" });
+  assert.deepEqual(w.f.mail(w.P.id).filter(item => !item.aside), []);
+
+  w.runs(w.A);
+  w.begin(w.A);
+  await w.end(w.A, { text: "Build passed" });
+  assert.deepEqual(w.f.mail(w.P.id).filter(item => !item.aside).map(item => item.text), ["Build passed"]);
+});
+
+test("after a question goes back, direct discussion stays quiet and a handoff wakes the coordinator once", async t => {
+  const w = world(t);
+  await w.ask(w.P, w.A);
+  await w.end(w.A, { text: "Clear on open or scroll?" });
+  assert.deepEqual(w.told(w.P), [[w.A.id, "idle", false]]);
+  await w.read(w.P);
+
+  await w.f.extension.typed({ id: w.A.id, text: "On open" });
+  w.begin(w.A);
+  await w.write(w.A, w.P, "Fixed and tested. Ready for review.");
+  await w.end(w.A, { text: "Fixed" });
+  await w.f.extension.typed({ id: w.A.id, text: "Thanks" });
+  w.begin(w.A);
+  await w.end(w.A, { text: "You're welcome" });
+  assert.deepEqual(w.f.mail(w.P.id).filter(item => !item.aside).map(item => item.text), ["Fixed and tested. Ready for review."]);
+});
+
 test("an answer is the answer: nothing follows it, and it asks for none", async t => {
   const w = world(t);
   await w.ask(w.A, w.B);

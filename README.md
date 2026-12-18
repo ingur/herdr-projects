@@ -11,9 +11,9 @@
 
 ## Features
 
-- Start threads from the coordinator, or make them yourself
-- Threads report back to the coordinator when they are done or stuck
-- Type in any chat, the coordinator knows what you said
+- The coordinator starts threads for focused discussions and tasks, and routes follow-ups to the same thread
+- Work through the coordinator or talk directly in any thread
+- Threads report back when they're done or need help
 - Files, changes and terminals next to your chats
 - Projects and threads come back after a restart
 

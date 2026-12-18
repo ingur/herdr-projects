@@ -54,13 +54,15 @@ test("thread_read gives the newest part of a thread's conversation and where all
   await assert.rejects(f.as(coordinator.id, "thread_read", { id: "coordinator" }), /not a thread/);
 });
 
-test("the instructions follow the session's kind, and ask for a title only while it has none", () => {
+test("the instructions follow the session's kind, and only plain chats retitle themselves on a change of subject", () => {
   const told = (kind, titleSource = "user") => instructions({ id: "thread-3", kind, title: "Parser", titleSource }, { title: "Compiler" });
   for (const kind of ["plain", "coordinator", "thread"]) {
     assert.match(told(kind), /The user's own words are/);
     assert.match(told(kind, "placeholder"), /title_set/);
     assert.doesNotMatch(told(kind), /title_set/);
   }
+  assert.match(told("plain", "agent"), /title_set/);
+  assert.doesNotMatch(told("thread", "agent"), /title_set/);
   assert.doesNotMatch(told("plain"), /thread|coordinator|`attach`/);
   assert.match(told("coordinator"), /coordinator of the project "Parser"/);
   assert.match(told("thread"), /You are thread-3, "Parser", a thread in the project "Compiler"/);
