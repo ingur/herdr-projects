@@ -14,7 +14,10 @@ function recipient(stateDir, sender, to) {
 export async function send(stateDir, sender, to, text, attach, io) {
   const message = draft(stateDir, sender, text, attach), receiver = recipient(stateDir, sender, to);
   const { view, error } = await deliver(stateDir, sender, receiver, { ...message, answer: owed.owes(stateDir, sender.id, receiver.id) || undefined }, io);
-  return { id: to, error: error && `could not be opened, and keeps your message: ${error}`, closed: view.open || error ? undefined : true };
+  return {
+    id: to, title: view.kind === "thread" ? view.title : undefined,
+    error: error && `could not be opened, and keeps your message: ${error}`, closed: view.open || error ? undefined : true,
+  };
 }
 
 // What a client sends: `text` is its own, `said` is the user's, word for word.

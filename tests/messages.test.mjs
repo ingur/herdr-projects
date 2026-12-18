@@ -58,8 +58,20 @@ test("core keeps every sender to the recipients of its kind and its project", as
 test("a list of recipients each get the message, whatever happens with the others", async t => {
   const f = fixture(t), coordinator = f.project(), worker = f.thread(coordinator, "Worker");
   const { text, value } = await f.as(coordinator.id, "message_send", { to: [worker.id, "thread-9"], text: "freeze" });
-  assert.deepEqual(value.recipients.map(({ id, error }) => [id, Boolean(error)]), [[worker.id, false], ["thread-9", true]]);
-  assert.match(text, /^Sent to thread-1\.\nthread-9: No thread-9[^\n]+$/);
+  assert.deepEqual(value.recipients.map(({ id, title, error }) => [id, title, Boolean(error)]), [[worker.id, "Worker", false], ["thread-9", undefined, true]]);
+  assert.match(text, /^Sent to Worker\.\nthread-9: No thread-9[^\n]+$/);
+});
+
+test("message_send shows titles and keeps distinct ids even when titles repeat", async t => {
+  const f = fixture(t), coordinator = f.project(), first = f.thread(coordinator, "Parser"), second = f.thread(coordinator, "Parser");
+  const send = to => f.as(coordinator.id, "message_send", { to, text: "go" });
+  const { text, value } = await send([first.id, second.id]);
+  assert.equal(text, "Sent to Parser.\nSent to Parser.");
+  assert.deepEqual(value.recipients.map(each => each.id), [first.id, second.id]);
+  await f.client.rename({ id: second.id, title: "Check <message> tags" });
+  assert.equal((await send(second.id)).text, "Sent to Check &lt;message> tags.");
+  assert.deepEqual(texts(f.mail(first.id)), ["go"]);
+  assert.deepEqual(texts(f.mail(second.id)), ["go", "go"]);
 });
 
 test("mail waits in the recipient's mailbox, oldest first, until its agent says it is stored", async t => {
@@ -79,7 +91,7 @@ test("mail waits in the recipient's mailbox, oldest first, until its agent says 
 
 test("a message opens a closed thread; the user's words open any session, a script's or an agent's only a thread", async t => {
   const f = fixture(t), coordinator = f.project(), worker = f.thread(coordinator, "Worker"), plain = f.save();
-  assert.equal((await f.as(coordinator.id, "message_send", { to: worker.id, text: "go" })).text, "Sent to thread-1.");
+  assert.equal((await f.as(coordinator.id, "message_send", { to: worker.id, text: "go" })).text, "Sent to Worker.");
   assert.equal(f.io.rows.at(-1).labels["projects.session"], worker.id);
   assert.equal((await f.as(worker.id, "message_send", { to: "coordinator", text: "done" })).text, "coordinator is closed, and reads this when the user opens it.");
   await f.client.send({ from: "Build", to: plain.id, text: "it failed" });
@@ -91,7 +103,7 @@ test("a message opens a closed thread; the user's words open any session, a scri
 test("a message that cannot open its recipient is kept, and its sender reads why", async t => {
   const f = fixture(t), coordinator = f.project(), worker = f.thread(coordinator, "Worker");
   f.io.missing = "tool";
-  assert.match((await f.as(coordinator.id, "message_send", { to: worker.id, text: "go" })).text, /^thread-1: could not be opened, and keeps your message: Couldn't find tool/);
+  assert.match((await f.as(coordinator.id, "message_send", { to: worker.id, text: "go" })).text, /^Worker: could not be opened, and keeps your message: Couldn't find tool/);
   assert.deepEqual(texts(f.mail(worker.id)), ["go"]);
 });
 
@@ -99,7 +111,7 @@ test("a message to a thread that had failed is only sent: the old error is not a
   const f = fixture(t), coordinator = f.project(), worker = f.thread(coordinator, "Worker");
   f.open(worker);
   await f.extension.ended({ id: worker.id, state: "failed", text: "limit" });
-  assert.equal((await f.as(coordinator.id, "message_send", { to: worker.id, text: "go on" })).text, "Sent to thread-1.");
+  assert.equal((await f.as(coordinator.id, "message_send", { to: worker.id, text: "go on" })).text, "Sent to Worker.");
 });
 
 test("another thread or a script cannot reopen a resolved thread", async t => {

@@ -39,9 +39,10 @@ async function sendEach(stateDir, me, { to, text, attach }, io) {
   return Promise.all(to.map(address => one(address).catch(error => ({ id: address, error: error.message }))));
 }
 
-function lineOf({ id, error, closed }) {
-  if (error) return `${id}: ${messages.inert(error)}`;
-  return closed ? `${id} is closed, and reads this when the user opens it.` : `Sent to ${id}.`;
+function lineOf({ id, title, error, closed }) {
+  const name = messages.inert(title ?? id);
+  if (error) return `${name}: ${messages.inert(error)}`;
+  return closed ? `${name} is closed, and reads this when the user opens it.` : `Sent to ${name}.`;
 }
 
 const actions = {
@@ -97,7 +98,7 @@ const actions = {
   message_send: {
     label: "Send message",
     kinds: PROJECT,
-    output: object({ recipients: { type: "array", items: object({ id: string, error: string, closed: { type: "boolean" } }, ["id"]) } }),
+    output: object({ recipients: { type: "array", items: object({ id: string, title: string, error: string, closed: { type: "boolean" } }, ["id"]) } }),
     parameters: object({
       to: { anyOf: [string, { type: "array", items: string, minItems: 1 }] }, text: { ...string, maxLength: 100000 },
       attach: { type: "array", items: string },

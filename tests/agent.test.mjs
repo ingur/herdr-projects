@@ -65,5 +65,6 @@ test("the instructions follow the session's kind, and only plain chats retitle t
   assert.doesNotMatch(told("thread", "agent"), /title_set/);
   assert.doesNotMatch(told("plain"), /thread|coordinator|`attach`/);
   assert.match(told("coordinator"), /coordinator of the project "Parser"/);
-  assert.match(told("thread"), /You are thread-3, "Parser", a thread in the project "Compiler"/);
+  assert.match(told("thread"), /You are "Parser", a thread in the project "Compiler"\. Your id is thread-3\./);
+  for (const kind of ["coordinator", "thread"]) assert.match(told(kind), /thread titles.*ids in tool calls/);
 });

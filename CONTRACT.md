@@ -26,7 +26,7 @@ Everything core can be asked, and by whom.
 | Ending | What everyone else gets who is owed an answer: the session's state and its last words. |
 | Mailbox | Where messages and endings for one recipient wait. Every session has one; the user has one. |
 | Project log | Every message of a project, every prompt the user typed in it and each thread's answer to it, in full. |
-| Title | 1 to 80 printable characters. `titleSource` says who set it: `placeholder` (nobody yet), `agent` or `user`. An agent cannot change a title the user set. Names that core uses itself, such as `user`, `coordinator` or `thread-3`, are refused. |
+| Title | A session's name, 1 to 80 printable characters. Use titles with the user and ids in tool calls. Titles may repeat. `titleSource` says who set it: `placeholder` (nobody yet), `agent` or `user`. An agent cannot change a title the user set. Names that core uses itself, such as `user`, `coordinator` or `thread-3`, are refused. |
 
 Rules for every call:
 
@@ -154,7 +154,7 @@ running (names of its jobs and subagents), unread (messages that still wake it),
 | `thread_read` | coordinator, thread | `id` | The newest part of a thread's conversation, and the file that holds all of it. |
 | `thread_stop` | coordinator | `id` | Closes a thread and everything it runs. |
 | `thread_resolve` | coordinator | `id` | Resolves a thread and closes it, or lets `shown` close it. One that is working, or has mail or a prompt to start on, gets 20 seconds to finish; then, or while it still runs something, the call is refused. |
-| `message_send` | coordinator, thread | `to` (one or a list), `text`, `attach?` | Sends a message. `attach` takes ids of what the user said in this project. It says for each recipient whether it was sent, waits until the user opens it, could not be opened and keeps the message, or was refused. One that is refused does not stop the others in the list. |
+| `message_send` | coordinator, thread | `to` (one or a list), `text`, `attach?` | Sends a message. `attach` takes ids of what the user said in this project. For each recipient it gives the id, the thread title when available, and what happened: sent, waiting for the user to open the session, kept after a failed launch, or refused. A refusal does not stop the other deliveries. |
 | `message_read` | coordinator, thread | `id` | One message of its project, in full. |
 | `title_set` | all | `title` | Sets its own title. |
 
