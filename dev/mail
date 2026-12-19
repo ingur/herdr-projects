@@ -72,7 +72,9 @@ const server = createServer((request, response) => {
       chunk({ role: "assistant", reasoning_content: "Stray thoughts" });
       await pause(0.5);
       chunk({ content: "Stray words" });
+      entry.wordsSent = true;
       await pause(1);
+      await model.holdAfterWords;
     }
     if (reply.text !== undefined) chunk({ role: "assistant", content: reply.text });
     else chunk({ role: "assistant", tool_calls: [{ index: 0, id: `call_${Date.now()}`, type: "function", function: { name: reply.tool, arguments: reply.args } }] });
@@ -321,13 +323,14 @@ const cases = {
 
   async burst({ C, W }) {
     await quiet(C);
+    const words = ["burst-one", "burst-two", "burst-three"];
     const before = from("coordinator").length, gate = Promise.withResolvers();
     model.hold = gate.promise;
     try {
       await type(C, "busy-coordinator");
       await next("coordinator", before);
       model.hold = undefined;
-      for (const word of ["burst-one", "burst-two", "burst-three"]) {
+      for (const word of words) {
         await prompt(W, word);
         await quiet(W);
       }
@@ -338,7 +341,9 @@ const cases = {
     await quiet(C);
     const updates = from("coordinator").slice(before + 1);
     expect(updates.length === 1, "updates that arrive together share a single wake");
-    expect(items(updates[0]).filter(item => item.includes("burst-")).length === 6, "each prompt and reply appears once");
+    const copies = items(updates[0]).filter(item => along(item) && item.includes("burst-"));
+    const expected = words.flatMap(word => [`\n${word}\n</attached>`, `\nheard: ${word}\n</message>`]);
+    expect(copies.length === expected.length && copies.every((copy, i) => copy.includes(expected[i])), "each prompt and reply appears once, in order");
   },
 
   async escUpdates({ C, W }) {
@@ -367,11 +372,21 @@ const cases = {
     await call("seen", { id: C });
     const before = from("coordinator").length, worker = from("thread").length;
     await press(C, ..."draft");
-    await type(W, "stray-words");
-    await given("coordinator", "stray-words");
-    await pause(0.3);
     const shown = /Stray thoughts|Thinking\.\.\.|Stray words|no_reply|No reply|stray-words/;
-    expect(!shown.test(await screen(C)), "a silent reply does not flash on screen");
+    const gate = Promise.withResolvers();
+    model.holdAfterWords = gate.promise;
+    try {
+      await type(W, "stray-words");
+      await given("coordinator", "stray-words");
+      await pause(0.3);
+      expect(!shown.test(await screen(C)), "a silent reply does not flash on screen");
+      await until("the preamble is streaming", () => from("coordinator")[before]?.wordsSent);
+      await pause(0.3);
+      expect(!shown.test(await screen(C)), "streamed words stay hidden before no_reply arrives");
+    } finally {
+      model.holdAfterWords = undefined;
+      gate.resolve();
+    }
     await quiet(W);
     await quiet(C);
     await pause(1);
@@ -380,7 +395,7 @@ const cases = {
     await press(C, ...[..."draft"].map(() => "backspace"));
     expect(from("coordinator").at(-1).messages.some(message => message.role === "assistant" && message.text.includes("Stray words")), "the provider gets its original content back on replay");
     expect(from("coordinator").length === before + 2 && from("thread").length === worker + 1, "two updates, no follow-up calls or return mail");
-    await type(W, "speak-up");
+    await prompt(W, "speak-up");
     await quiet(W);
     await quiet(C);
     expect((await screen(C)).includes("Here is the result.") && (await view(C)).news, "a real update still reaches the user");
@@ -388,7 +403,7 @@ const cases = {
 
   async direct({ C, W }) {
     await quiet(C);
-    for (const input of [phone, type]) {
+    for (const input of [phone, prompt]) {
       model.delay = 1;
       const before = from("coordinator").length;
       await type(W, "direct-1");
@@ -634,6 +649,7 @@ const cases = {
     const copies = items(await conversation(C)).filter(item => item.includes(`id="${message.id}"`));
     expect(copies.length === 1 && copies[0].includes('to="client:phone"'), "the coordinator sees the addressed answer even with no later chat post");
     await tool(W, "message_send", { to: "user", text: "reply-2" });
+    await until("the send is refused", () => results("say it here").length);
     await quiet(W);
     expect(!waiting(), "no replay and nothing addressed to the user");
   },
@@ -759,7 +775,7 @@ const cases = {
     await quiet(id);
     await quiet(C);
     expect(from("coordinator").length <= before + 1 && String(await told(C, id)) === "stopped", "the coordinator gets a copy that says the user stopped it, and is not woken");
-    await type(id, "taken-2");
+    await prompt(id, "taken-2");
     await quiet(id);
     const resumed = items(await conversation(C)).filter(item => along(item) && item.includes("taken-2"));
     expect(resumed.length === 2, "it gets the user's follow-up and the answer");
@@ -777,10 +793,10 @@ const cases = {
 
   async shared({ C }) {
     const id = await begin(C, "Shared", "SLEEP 1");
-    await type(id, "also-webp");
+    await prompt(id, "also-webp");
     await quiet(id);
     expect(items(await conversation(C)).filter(item => along(item) && item.includes("also-webp")).length === 2, "the coordinator gets the steer and reply once");
-    await type(id, "thanks");
+    await prompt(id, "thanks");
     await quiet(id);
     const request = await conversation(C);
     expect(items(request).filter(item => along(item) && item.includes("thanks")).length === 2, "the later exchange also reaches it once");
@@ -798,8 +814,9 @@ const cases = {
     expect(/^<message id="([^"]+)" from="client:phone">\n<attached from="user" id="\1">\nphone-1\n<\/attached>\n<\/message>$/.test(mail), `the thread reads the return address and the user's words: ${mail}`);
     expect(!waiting(), "local words stay in the chat");
     await tool(W, "message_send", { to: "client:phone", text: "I'm on it" });
+    await until("the reply reaches the phone", waiting);
     await quiet(W);
-    await type(W, "back at my desk");
+    await prompt(W, "back at my desk");
     await quiet(W);
     const sent = await receive();
     expect(sent.text === "I'm on it" && !waiting(), "only explicit messages reach the phone");
@@ -868,8 +885,7 @@ const cases = {
     await quiet(id);
     expect(items(await conversation(C)).some(item => along(item) && item.includes("reading-2")), "the coordinator reads that along");
     await tool(C, "thread_read", { id });
-    await quiet(C);
-    expect(results("user: reading-2").length, "the coordinator can read a thread the user typed in");
+    await until("the coordinator can read a thread the user typed in", () => results("user: reading-2").length);
     await resolve();
     await call("shown", { from: "PC", id, shown: false });
     expect(!(await view(id)).open, "it closes when it is no longer shown");

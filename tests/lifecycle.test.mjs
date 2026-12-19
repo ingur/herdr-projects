@@ -262,11 +262,14 @@ test("however a resolved thread closes, its coordinator is not told again", asyn
 });
 
 test("opening a resolved thread to read it starts nothing and leaves it resolved", async t => {
-  const w = await resolvedWhileShown(t);
-  await w.leave();
+  const w = world(t);
+  await w.phone(w.A);
+  const [message] = w.f.mail(w.A.id);
+  await w.f.client.resolve({ id: w.A.id });
   await w.f.client.open({ id: w.A.id });
   await w.f.enter(w.f.io.rows.at(-1), "a");
-  assert.deepEqual([w.f.mail(w.A.id).every(({ aside }) => aside), w.f.record(w.A.id).resolved], [true, true]);
+  assert.deepEqual(w.f.mail(w.A.id).map(item => [item.id, item.aside]), [[message.id, true]]);
+  assert.equal(w.f.record(w.A.id).resolved, true);
 });
 
 test("a thread that two apps show closes when neither shows it", async t => {
