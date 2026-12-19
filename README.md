@@ -13,7 +13,7 @@
 
 - The coordinator starts threads for focused discussions and tasks, and routes follow-ups to the same thread
 - Work through the coordinator or talk directly in any thread
-- Threads report back when they're done or need help
+- The coordinator follows each thread, brings you results and stays out of conversations you're already having
 - Files, changes and terminals next to your chats
 - Projects and threads come back after a restart
 
@@ -26,7 +26,7 @@ pi install git:github.com/ingur/herdr-projects
 node ~/.pi/agent/git/github.com/ingur/herdr-projects/app/install.mjs  # adds Projects to herdr
 ```
 
-To update, run `pi update --extensions` and then the installer (the second line) again.
+To update, finish outstanding work and drain client mail with the old version. Stop all agents and clients, run `pi update --extensions` and the installer (the second line) again, then restart with updated clients. Don’t mix versions; old mail isn't moved into client mailboxes.
 
 > [!TIP]
 > Works well with [pi-background](https://github.com/ingur/pi-background) and [pi-subagents](https://github.com/ingur/pi-subagents).
@@ -54,6 +54,8 @@ Your own herdr shortcuts work here too: a new tab is a new terminal, the next sp
 ## Good to know
 
 - A red `!` means an agent needs you, a blue dot means there is something new to read.
+- The coordinator sees up to 1,500 characters per part of each copy and can read the original. A prompt and its reply can each use a coordinator model turn, even when it stays silent.
+- Writing a client? [Send user input and listen for replies](CONTRACT.md#client-messages). Agents choose when to send to your client; chats are not forwarded automatically.
 - Right-click a thread to resolve it when it's done. You can always open it again.
 - Agents don't see variables you only set in one terminal, such as an API key. Put those in your shell profile.
 - Projects are stored in `~/.local/state/herdr-projects`, not in your repo.
@@ -69,7 +71,9 @@ Your own herdr shortcuts work here too: a new tab is a new terminal, the next sp
 
 ```sh
 dev/try-herdr  # a separate herdr window that runs this checkout
+npm run check
 npm test
+dev/mail       # real pi and hc, scripted model; needs pi-background and pi-subagents alongside this repo
 ```
 
 [CONTRACT.md](CONTRACT.md) describes the full API.

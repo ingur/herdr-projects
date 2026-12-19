@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import type { ExtensionAPI, ExtensionContext, Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { ContextEditableContent, ExtensionAPI, ExtensionContext, Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import * as agent from "../core/agent.mjs";
 import * as core from "../core/extension.mjs";
 import * as adapter from "./adapter.mjs";
@@ -7,12 +7,12 @@ import { conversation, did, short } from "./shared/conversation.ts";
 import { arrived, folding, listing, mailLine, plain, reading, sending, toolLine } from "./shared/look.ts";
 
 type Session = { id: string; kind: "plain" | "coordinator" | "thread"; title: string; titleSource: string };
-type Mail = { type: "message" | "thread"; id: string; aside: boolean; from: string; fromTitle?: string; state?: string; text: string; attached?: { text: string }[]; content: string };
+type Mail = { type: "message" | "thread"; id: string; aside: boolean; update: boolean; from: string; fromTitle?: string; state?: string; text: string; attached?: { text: string }[]; content: string };
 type Args = { to?: string | string[]; text?: string; title?: string; instruction?: string; attach?: string[]; model?: string; thinking?: string };
 type Sent = { content: { text: string }[]; details: { recipients?: { id: string; error?: string }[] } };
 type Work = { name: string; holds: boolean };
-type Arrived = { id: string; title: string; state?: string; text: string };
-type Draws = Pick<ToolDefinition<any, any>, "renderCall" | "renderResult">;
+type Arrived = { id: string; title: string; state?: string; text: string; update: boolean };
+type Draws = Pick<ToolDefinition<any, any>, "renderShell" | "renderCall" | "renderResult">;
 
 const MAIL_TYPES = ["message", "thread"];
 const usage = "Usage: /projects new [name]";
@@ -28,6 +28,8 @@ function refused({ content, details: { recipients } }: Sent) {
   return recipients.filter(({ error }) => error).map(({ id, error }) => `${titleOf(id)}: ${error}`).join("\n");
 }
 
+const hidden = () => ({ render: () => [], invalidate() {} });
+
 const drawn = {
   thread_start: sending<Args>(({ title = "" }) => `To ${title}`, ({ instruction, attach }) => withAttached(instruction, attach), "new thread"),
   thread_list: listing("thread"),
@@ -39,6 +41,7 @@ const drawn = {
     renderResult: (sent: Sent, _options: object, theme: Theme) => plain(theme, refused(sent), "error"),
   },
   message_read: reading("message_read", id => id),
+  no_reply: { renderShell: "self", renderCall: hidden, renderResult: hidden },
   title_set: { ...reading("title_set", titleOf), renderCall: ({ title }: Args, theme: Theme) => toolLine(theme, "title_set", title) },
 } as Record<string, Draws>;
 
@@ -46,8 +49,20 @@ function checkModel(name: string, ctx: ExtensionContext) {
   if (!ctx.modelRegistry.getAll().some(each => `${each.provider}/${each.id}` === name)) throw new Error(`Unknown model: ${name}. Run \`pi --list-models\` to see all models.`);
 }
 
-const textOf = (message: any): string => message.content.map((part: { text?: string }) => part.text ?? "").join("").trim();
-const lastAnswer = (ctx: ExtensionContext): any => ctx.sessionManager.getBranch().findLast(entry => entry.type === "message" && entry.message.role === "assistant");
+const textOf = (content: { type: string; text?: string }[]) => content.map(part => part.text ?? "").join("").trim();
+const isUpdate = ({ customType, details }: { customType: string; details?: unknown }) => MAIL_TYPES.includes(customType) && !!(details as Arrived)?.update;
+
+// Check the whole batch since the last answer. A <typed> id can precede a still queued follow-up.
+function tookRequest(ctx: ExtensionContext) {
+  const branch = ctx.sessionManager.getBranch();
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i];
+    if (entry.type === "message" && entry.message.role === "assistant") break;
+    if (entry.type === "message" && entry.message.role === "user") return true;
+    if (entry.type === "custom_message" && entry.customType !== "typed" && !isUpdate(entry)) return true;
+  }
+  return false;
+}
 
 const SIGNALS = ["SIGHUP", "SIGTERM"] as const;
 
@@ -57,9 +72,10 @@ export default function projects(pi: ExtensionAPI) {
   let me: Session | undefined;
   let stopWatching = () => {};
   let stopFollowing: (() => void) | undefined;
-  let outcome = "completed";
+  let failure: string | undefined;
   let again: ReturnType<typeof setTimeout>;
-  let wokenBy: string | undefined;
+  let run: { wake?: string } | undefined;
+  let observing = false, quiet: { call: string; content: ContextEditableContent } | undefined;
 
   const notify = (ctx: ExtensionContext, error: unknown) => ctx.ui.notify(`Projects: ${error instanceof Error ? error.message : String(error)}`, "error");
   // Herdr or the computer ends pi, in any order with the others. It writes nothing anymore; core finds out afterwards what happened.
@@ -81,45 +97,42 @@ export default function projects(pi: ExtensionAPI) {
     catch (error) { show(session, ctx); notify(ctx, error); }
   }
 
-  // What wakes the agent is shown; copies are not.
-  function entryOf({ type, id, aside, from, fromTitle, state, text, attached = [], content }: Mail) {
-    const details: Arrived = { id, title: fromTitle ?? party(from), state, text: [...attached.map(part => part.text), text].filter(Boolean).join("\n\n") };
-    return { type: "custom_message" as const, customType: type, content, display: !aside, details };
+  function entryOf({ type, id, aside, update, from, fromTitle, state, text, attached = [], content }: Mail) {
+    const details: Arrived = { id, title: fromTitle ?? party(from), state, update, text: [...attached.map(part => part.text), text].filter(Boolean).join("\n\n") };
+    return { type: "custom_message" as const, customType: type, content, display: !aside && !update, details };
   }
 
   function read(session: Session, ctx: ExtensionContext) {
-    const { items, errors = [] } = core.mail({ id: session.id }) as { items: Mail[]; errors?: { id: string; error: string }[] };
+    const { items, prompting, errors = [] } = core.mail({ id: session.id }) as { items: Mail[]; prompting: boolean; errors?: { id: string; error: string }[] };
     for (const { id, error } of errors) {
       if (!unreadable.has(id)) notify(ctx, `Couldn't read message ${id}: ${error}`);
       unreadable.add(id);
     }
-    return items;
+    return { items, prompting };
   }
 
   function held(items: Mail[], ctx: ExtensionContext) {
-    const ids = new Set(ctx.sessionManager.getEntries().map(entry => entry.type === "custom_message" && MAIL_TYPES.includes(entry.customType) && (entry.details as Arrived).id));
+    if (!items.length) return [];
+    const ids = new Set(ctx.sessionManager.getEntries().map(entry => entry.type === "custom_message" && MAIL_TYPES.includes(entry.customType) && (entry.details as Arrived)?.id));
     return items.filter(item => ids.has(item.id));
   }
 
   // Mail that is neither in the conversation nor with pi.
   function due(items: Mail[], ctx: ExtensionContext) {
     const kept = held(items, ctx);
-    return items.filter(item => !kept.includes(item) && item.id !== wokenBy);
-  }
-
-  function entriesOf(session: Session, mail: Mail[]) {
-    for (const item of mail) core.heard({ id: session.id, item });
-    return mail.map(entryOf);
+    return items.filter(item => !kept.includes(item) && item.id !== run?.wake);
   }
 
   // What made this session fail, such as a usage limit, often makes others fail too. Waking for each of them would only fail again.
-  const wakes = ({ aside, state }: Mail) => !aside && !(outcome === "error" && state === "failed");
+  const wakes = ({ aside, state }: Mail) => !aside && !(failure && state === "failed");
 
-  // One item starts a run. Mail behind it is for the end of a turn.
-  function give(session: Session, items: Mail[], ctx: ExtensionContext) {
-    const mail = due(items, ctx), first = mail.findIndex(wakes), given = first < 0 ? mail : mail.slice(0, first + 1);
-    if (first >= 0) wokenBy = mail[first].id;
-    entriesOf(session, given).forEach((entry, index) => pi.sendMessage(entry, { triggerTurn: index === first }));
+  // Earlier updates go with the first direct request. Otherwise they share a wake of their own.
+  function give(items: Mail[], ctx: ExtensionContext) {
+    const mail = due(items, ctx), direct = mail.findIndex(item => !item.update && wakes(item));
+    const wake = direct < 0 ? mail.findLastIndex(wakes) : direct;
+    if (wake >= 0) run = { wake: mail[wake].id };
+    const given = wake < 0 ? mail : mail.slice(0, wake + 1);
+    given.forEach((item, index) => pi.sendMessage(entryOf(item), { triggerTurn: index === wake }));
   }
 
   // pi writes a new conversation to its file with the first prompt or answer; until then nothing is safe on disk.
@@ -129,16 +142,17 @@ export default function projects(pi: ExtensionAPI) {
   }
 
   // What pi cannot take yet, such as while it compacts, is tried again every second.
-  function later(ctx: ExtensionContext) {
+  function later(ctx: ExtensionContext, delay = 1000) {
     clearTimeout(again);
-    again = setTimeout(() => look(ctx).catch(error => notify(ctx, error)), 1000);
+    again = setTimeout(() => look(ctx).catch(error => notify(ctx, error)), delay);
   }
 
   async function look(ctx: ExtensionContext) {
     clearTimeout(again);
     if (!me) return;
-    const items = read(me, ctx);
-    if (ctx.isIdle() && !wokenBy) give(me, items, ctx);
+    const { items, prompting } = read(me, ctx);
+    // pi still says idle during input handlers and model checks. A mail wake then would preempt the user's prompt.
+    if (!run && !prompting && ctx.isIdle()) give(items, ctx);
     if (due(items, ctx).length) later(ctx);
     await store(me, items, ctx);
   }
@@ -186,46 +200,91 @@ export default function projects(pi: ExtensionAPI) {
     else show(me, ctx);
   }));
 
-  pi.on("input", reporting(async event => {
+  pi.on("input", reporting(async (event, ctx) => {
     if (!me || event.source !== "interactive") return;
     const { content } = await core.typed({ id: me.id, text: event.text }, io);
     if (content) pi.sendMessage({ customType: "typed", content, display: false }, { triggerTurn: false });
   }));
 
+  // Until the tool call arrives even the first words may belong to a silent turn.
+  pi.registerMarkdownTransformer((text, { isStreaming }) => observing && isStreaming ? "" : text, { messageTypes: ["assistant", "assistant-thinking"] });
+
+  function observe(ctx: ExtensionContext, active: boolean) {
+    if (observing === active) return;
+    observing = active;
+    ctx.ui.setWorkingVisible(!active);
+    ctx.ui.setHiddenThinkingLabel(active ? "" : undefined);
+  }
+
   pi.on("before_agent_start", reporting(async (event, ctx) => {
     if (!me) return;
     show(core.current({ id: me.id }).session, ctx);
+    quiet = undefined;
+    observe(ctx, me.kind === "coordinator" && event.messageType === "custom" && isUpdate(event.message));
+    // Only now has the prompt passed input handlers and model checks. pi inserts this mail before it.
+    if (me.kind === "coordinator" && event.messageType === "user") {
+      for (const item of due(read(me, ctx).items, ctx)) if (item.update) pi.sendMessage(entryOf(item), { triggerTurn: false });
+    }
     event.systemPromptOptions.sections.projects = agent.instructions({ id: me.id });
     doing({ model: ctx.model && `${ctx.model.provider}/${ctx.model.id}`, thinking: pi.getThinkingLevel() });
   }));
 
-  pi.on("agent_start", () => { if (me) core.started({ id: me.id }); });
-  // By then the mail it works on is in the conversation, so what it answers with a tool counts as answered.
+  // Pi is idle again before its settled handlers run. Keep new mail out until ours has finished.
+  pi.on("agent_start", () => {
+    if (!me) return;
+    run ??= {};
+    core.started({ id: me.id });
+  });
   pi.on("tool_execution_start", reporting(({ toolName, args }, ctx) => {
-    doing({ last: did(toolName, args) });
+    if (toolName !== "no_reply") doing({ last: did(toolName, args) });
     return look(ctx);
   }));
+  pi.on("message_start", ({ message }, ctx) => {
+    if (observing && message.role === "assistant" && tookRequest(ctx)) observe(ctx, false);
+  });
   pi.on("message_end", ({ message }, ctx) => {
-    if (message.role === "assistant" && textOf(message)) doing({ last: short(textOf(message)), context: Math.round(ctx.getContextUsage()?.percent ?? 0) });
+    if (message.role !== "assistant") return;
+    quiet = undefined;
+    const calls = message.content.filter(part => part.type === "toolCall");
+    if (message.stopReason === "length") return;
+    if (observing && calls.length === 1 && calls[0].name === "no_reply") {
+      quiet = { call: calls[0].id, content: message.content };
+      return { message: { ...message, content: calls } };
+    }
+    const text = textOf(message.content);
+    if (text) doing({ last: short(text), context: Math.round(ctx.getContextUsage()?.percent ?? 0) });
   });
 
   // A run that is stopping takes no mail. Esc during a tool still ends the turn as completed, with the run's signal aborted.
   pi.on("turn_end", reporting(async (event, ctx) => {
-    if (!me || event.outcome !== "completed" || ctx.signal?.aborted) return;
-    const mail = due(read(me, ctx), ctx);
-    if (mail.length) return { entries: [...event.entries, ...entriesOf(me, mail)], continue: event.continue || mail.some(item => !item.aside) };
+    if (!me || event.message.role !== "assistant") return;
+    const entries = [...event.entries];
+    // Keep signed blocks together on replay, without showing them in the chat.
+    if (quiet && quiet.content.length > 1) entries.push({ type: "context_edit", targetId: event.messageEntryId, replacement: { content: quiet.content } });
+    failure = event.message.stopReason === "length" ? "The answer was cut short." : event.outcome === "error" ? event.message.errorMessage || "Request failed" : undefined;
+    if (failure || event.outcome !== "completed" || ctx.signal?.aborted) return { entries };
+    if (!event.toolResults.length) core.posted({ id: me.id, text: textOf(event.message.content) });
+
+    // A direct question takes preceding updates with it. Other updates get their own run.
+    const waiting = due(read(me, ctx).items, ctx);
+    const pending = event.context.pendingMessages.some(message => message.role === "user");
+    const mail = pending ? waiting : waiting.slice(0, waiting.findLastIndex(item => !item.update) + 1);
+    entries.push(...mail.map(entryOf));
+    return { entries, continue: event.continue || mail.some(item => !item.update && !item.aside) };
   }));
 
-  pi.on("agent_before_settle", event => { outcome = event.outcome; });
   pi.on("agent_settled", reporting(async (event, ctx) => {
     if (!me) return;
-    wokenBy = undefined;
-    await store(me, read(me, ctx), ctx);
-    const answer = lastAnswer(ctx)?.message, failed = outcome === "error";
-    const state = event.aborted ? "stopped" : failed ? "failed" : "idle";
-    const text = failed ? answer?.errorMessage : answer && textOf(answer);
-    await core.ended({ id: me.id, state, text: text ?? "" }, io);
-    later(ctx);
+    try {
+      await store(me, read(me, ctx).items, ctx);
+      if (event.aborted) failure = undefined;
+      const state = event.aborted ? "stopped" : failure ? "failed" : "idle";
+      await core.ended({ id: me.id, state, error: failure }, io);
+    } finally {
+      observe(ctx, false);
+      run = undefined;
+      later(ctx, 0);
+    }
   }));
 
   pi.registerMessageRenderer<Arrived>("thread", arrived as never);
@@ -235,12 +294,13 @@ export default function projects(pi: ExtensionAPI) {
   for (const { name, label, description, parameters, output } of agent.tools) {
     pi.registerTool({
       name, label, description, parameters, outputSchema: output, defaultActive: false, ...drawn[name],
-      async execute(_call, args: Args, _signal, _update, ctx) {
+      async execute(call, args: Args, _signal, _update, ctx) {
+        if (name === "no_reply" && call !== quiet?.call) throw new Error("Use no_reply alone on a thread update. Answer direct requests.");
         if (args.model) checkModel(args.model, ctx);
         const { text, value } = await agent.act({ id: me!.id, tool: name, args }, io);
         show(core.current({ id: me!.id }).session, ctx);
         const details = JSON.parse(JSON.stringify(value));
-        return { content: [{ type: "text" as const, text }], details, structuredContent: details };
+        return { content: [{ type: "text" as const, text }], details, structuredContent: details, terminate: name === "no_reply" };
       },
     });
   }

@@ -3,16 +3,17 @@
 // The model is scripted here, so a run costs nothing and needs no login.
 // `dev/mail` runs every case; `dev/mail esc compact` runs those two.
 import { execFile } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { locked, readActivity } from "../core/state.mjs";
 import { promisify } from "node:util";
 
-const repo = fileURLToPath(new URL("..", import.meta.url)), root = join(repo, ".state", "mail");
+const repo = fileURLToPath(new URL("..", import.meta.url)), root = mkdtempSync(join(tmpdir(), "projects-mail-"));
 const stateDir = join(root, "herdr-projects"), folder = join(root, "work"), agentDir = join(root, "pi");
-const core = "p-mail", coreState = join(process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state"), "herdr-core", core);
+const core = `p-mail-${process.pid}`, coreState = join(process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state"), "herdr-core", core);
 
 for (const name of ["HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE"]) delete process.env[name];
 process.env.HC_SESSION = core;
@@ -24,13 +25,28 @@ const io = { adapter }, run = promisify(execFile);
 const requests = [], model = { delay: 0, down: false, summary: { text: "Summary." } };
 const textOf = message => typeof message.content === "string" ? message.content : (message.content ?? []).map(part => part.text ?? "").join("\n");
 
-function answer(messages) {
+function answer(messages, from) {
   if (textOf(messages[0]).includes("summarization")) return model.summary;
   const last = messages.at(-1), said = textOf(last);
-  if (last.role === "tool") return { text: "ok" };
+  if (from === "thread" && model.partial) {
+    model.partial = false;
+    return { text: "Abandoned words", finish: "length" };
+  }
+  if (from === "thread" && last.role === "tool" && model.empty) {
+    model.empty = false;
+    return { text: "" };
+  }
+  if (said.startsWith("<typed ") && said.includes("queued-question")) return { tool: "no_reply", args: "{}" };
+  if (said.startsWith("<typed ") && said.includes("follow-up-direct")) return { tool: "thread_list", args: "{}" };
+  if (last.role === "tool") return { text: said.includes("Answer direct requests") ? "direct answer" : "ok" };
   if (model.down || /^FAIL$/m.test(said)) return { error: "Your credit balance is too low" };
+  if (from === "coordinator" && (said.includes("stay-silent") || /^<(thread |message [^>]*( to=| from="thread-))/.test(said))) {
+    if (said.includes("observe-with-tool")) return { tool: "thread_list", args: "{}" };
+    if (said.includes("speak-up")) return { text: "Here is the result." };
+    return { tool: "no_reply", args: "{}", preamble: said.includes("stray-words") };
+  }
   const call = [...said.matchAll(/^CALL (\w+) (\{.*\})$/gm)].at(-1), sleep = said.match(/^SLEEP (\d+)$/m);
-  if (call) return { tool: call[1], args: call[2] };
+  if (call) return { tool: call[1], args: call[2], preamble: said.includes("with-preamble") };
   if (sleep) return { tool: "bash", args: JSON.stringify({ command: `sleep ${sleep[1]}` }) };
   return { text: `heard: ${said.replace(/<[^>]*>/g, "").trim().replace(/\s+/g, " ").slice(0, 60)}` };
 }
@@ -45,15 +61,22 @@ const server = createServer((request, response) => {
       messages: messages.map(message => ({ role: message.role, text: textOf(message) })), asked: Date.now(),
     };
     requests.push(entry);
+    await model.hold;
     await new Promise(done => setTimeout(done, model.delay * 1000));
     entry.answered = Date.now();
-    const reply = answer(messages);
+    const reply = answer(messages, entry.from);
     if (reply.error) return response.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: reply.error } }));
     const chunk = (delta, finish = null) => response.write(`data: ${JSON.stringify({ id: "c", object: "chat.completion.chunk", model: "script", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
     response.writeHead(200, { "content-type": "text/event-stream" });
-    if (reply.text) chunk({ role: "assistant", content: reply.text });
+    if (reply.preamble) {
+      chunk({ role: "assistant", reasoning_content: "Stray thoughts" });
+      await pause(0.5);
+      chunk({ content: "Stray words" });
+      await pause(1);
+    }
+    if (reply.text !== undefined) chunk({ role: "assistant", content: reply.text });
     else chunk({ role: "assistant", tool_calls: [{ index: 0, id: `call_${Date.now()}`, type: "function", function: { name: reply.tool, arguments: reply.args } }] });
-    chunk({}, reply.text ? "stop" : "tool_calls");
+    chunk({}, reply.finish ?? (reply.tool ? "tool_calls" : "stop"));
     response.write(`data: ${JSON.stringify({ id: "c", object: "chat.completion.chunk", model: "script", choices: [], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } })}\n\n`);
     response.end("data: [DONE]\n\n");
   });
@@ -79,15 +102,15 @@ const sessions = async () => (await call("list")).sessions;
 const view = async id => (await sessions()).find(session => session.id === id);
 const terminal = async id => (await view(id)).terminal;
 const pid = async id => JSON.parse(await hc("get", await terminal(id), "--json")).pid;
-const script = (to, text) => call("send", { from: "Test", to, text });
-const phone = (to, said, text) => call("send", { from: "Phone", to, said, text });
+const script = (to, text) => call("send", { client: "test", to, text });
+const control = async (action, options) => JSON.parse((await run(join(stateDir, "bin", "control"), [action, JSON.stringify(options)], { timeout: 30000 })).stdout);
+const phone = (to, userText, text) => control("send", { client: "phone", to, userText, text });
+const receive = () => control("receive", { client: "phone" });
+const waiting = () => mailbox.pending(stateDir, "client:phone");
 const type = async (id, text) => hc("send", await terminal(id), text);
 const tool = (id, name, args) => type(id, `CALL ${name} ${JSON.stringify(args)}`);
 const press = async (id, ...keys) => hc("keys", await terminal(id), ...keys);
 const screen = async id => hc("read", await terminal(id));
-const userMail = () => mailbox.read(stateDir, "user").items;
-const forUser = word => userMail().filter(item => item.text.includes(word));
-const clear = () => call("collect", { taken: userMail().map(item => item.id) });
 
 const from = kind => requests.filter(request => request.from === kind);
 const results = word => requests.flatMap(request => request.messages).filter(message => message.role === "tool" && message.text.includes(word));
@@ -111,8 +134,9 @@ const quiet = id => until(`${id} is idle with an empty mailbox`, async () => {
 
 // The model's answer to the typed prompt is on its way back to the session.
 async function prompt(id, word) {
+  const before = requests.length;
   await type(id, word);
-  return until(`the prompt ${word}`, () => requests.find(request => request.answered && request.messages.at(-1).text.includes(word)));
+  return until(`the prompt ${word}`, () => requests.slice(before).find(request => request.answered && request.messages.at(-1).text === word));
 }
 
 // The conversation as the model is given it at the session's next prompt.
@@ -133,9 +157,9 @@ async function begin(C, title, instruction) {
 
 // What the coordinator was told of a thread that stopped.
 const told = async (C, id) => items(await conversation(C)).filter(item => item.startsWith(`<thread id="${id}"`)).map(item => item.match(/ state="(\w+)"/)[1]);
+const posts = async (C, id) => items(await conversation(C)).filter(item => item.includes(`from="${id}"`) && item.includes(' to="user"')).map(item => item.split("\n")[1]);
 
 async function start() {
-  rmSync(root, { recursive: true, force: true });
   mkdirSync(folder, { recursive: true });
   mkdirSync(join(agentDir, "extensions"), { recursive: true });
   await new Promise(done => server.listen(0, "127.0.0.1", done));
@@ -144,7 +168,7 @@ async function start() {
     models: [{ id: "script", name: "script", cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
   } } }));
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify({
-    defaultProvider: "script", defaultModel: "script", compaction: { enabled: true, reserveTokens: 1000, keepRecentTokens: 1 },
+    defaultProvider: "script", defaultModel: "script", hideThinkingBlock: true, compaction: { enabled: true, reserveTokens: 1000, keepRecentTokens: 1 },
     packages: [repo, join(repo, "..", "pi-background"), join(repo, "..", "pi-subagents")],
   }));
   writeFileSync(join(agentDir, "extensions", "ask.ts"), 'export default pi => pi.registerCommand("ask", { handler: (_args, ctx) => ctx.ui.confirm("Sure?", "Really?") });');
@@ -249,24 +273,254 @@ const cases = {
 
   async along({ C, W }) {
     await quiet(C);
-    let before = from("coordinator").length;
+    await call("seen", { id: C });
+    const before = from("coordinator").length, { last } = await view(C);
     await phone(W, "along-1");
     await quiet(W);
     await quiet(C);
-    expect(from("coordinator").length === before, "what others say starts no run");
+    const after = await view(C);
+    expect(from("coordinator").length > before, "thread conversation wakes the coordinator");
+    expect(!after.news && !after.unread && after.last === last, "no_reply leaves no badge or last words");
+    expect(!waiting(), "the chat is not forwarded to a client");
 
-    model.delay = 3;
-    await type(C, "along-0");
-    await next("coordinator", before);
+    model.delay = 2;
+    await phone(C, "along-0");
+    await given("coordinator", "along-0");
+    model.delay = 0;
     await phone(W, "along-2");
+    await quiet(W);
+    await quiet(C);
+    expect((await screen(C)).includes("heard: along-0"), "a thread update cannot replace the coordinator's answer");
+    const request = await conversation(C);
+    for (const word of ["along-1", "along-2"]) {
+      const copies = items(request).filter(item => along(item) && item.includes(word));
+      expect(copies.length === 2, "the coordinator sees the user's words and the reply once each");
+    }
+  },
+
+  async early({ C, W }) {
+    for (const [send, word] of [[type, "typed-correction"], [phone, "phone-correction"]]) {
+      await quiet(C);
+      await quiet(W);
+      const before = from("coordinator").length, worker = from("thread").length;
+      const gate = Promise.withResolvers();
+      model.hold = gate.promise;
+      try {
+        await send(W, word);
+        const update = await next("coordinator", before);
+        const request = await next("thread", worker);
+        expect(!request.answered && items(update).some(item => along(item) && item.includes(word)), "the correction reaches the coordinator before the thread answers");
+      } finally {
+        model.hold = undefined;
+        gate.resolve();
+      }
+      await quiet(W);
+      await quiet(C);
+    }
+  },
+
+  async burst({ C, W }) {
+    await quiet(C);
+    const before = from("coordinator").length, gate = Promise.withResolvers();
+    model.hold = gate.promise;
+    try {
+      await type(C, "busy-coordinator");
+      await next("coordinator", before);
+      model.hold = undefined;
+      for (const word of ["burst-one", "burst-two", "burst-three"]) {
+        await prompt(W, word);
+        await quiet(W);
+      }
+    } finally {
+      model.hold = undefined;
+      gate.resolve();
+    }
+    await quiet(C);
+    const updates = from("coordinator").slice(before + 1);
+    expect(updates.length === 1, "updates that arrive together share a single wake");
+    expect(items(updates[0]).filter(item => item.includes("burst-")).length === 6, "each prompt and reply appears once");
+  },
+
+  async escUpdates({ C, W }) {
+    await quiet(C);
+    const before = from("coordinator").length, gate = Promise.withResolvers();
+    model.hold = gate.promise;
+    try {
+      await type(C, "about-to-stop");
+      await next("coordinator", before);
+      model.hold = undefined;
+      await prompt(W, "old-news");
+      await quiet(W);
+      await press(C, "esc");
+      await quiet(C);
+    } finally {
+      model.hold = undefined;
+      gate.resolve();
+    }
+    expect(from("coordinator").length === before + 1, "Esc did not start a run for old copies");
+    const request = await conversation(C, "check-old-news");
+    expect(count(request, "message", "old-news") === 2, "both copies reached the conversation once");
+  },
+
+  async silent({ C, W }) {
+    await quiet(C);
+    await call("seen", { id: C });
+    const before = from("coordinator").length, worker = from("thread").length;
+    await press(C, ..."draft");
+    await type(W, "stray-words");
+    await given("coordinator", "stray-words");
+    await pause(0.3);
+    const shown = /Stray thoughts|Thinking\.\.\.|Stray words|no_reply|No reply|stray-words/;
+    expect(!shown.test(await screen(C)), "a silent reply does not flash on screen");
+    await quiet(W);
+    await quiet(C);
+    await pause(1);
+    const chat = await screen(C);
+    expect(chat.includes("draft") && !shown.test(chat) && !(await view(C)).news, "no words, tool row, lost draft or news");
+    await press(C, ...[..."draft"].map(() => "backspace"));
+    expect(from("coordinator").at(-1).messages.some(message => message.role === "assistant" && message.text.includes("Stray words")), "the provider gets its original content back on replay");
+    expect(from("coordinator").length === before + 2 && from("thread").length === worker + 1, "two updates, no follow-up calls or return mail");
+    await type(W, "speak-up");
+    await quiet(W);
+    await quiet(C);
+    expect((await screen(C)).includes("Here is the result.") && (await view(C)).news, "a real update still reaches the user");
+  },
+
+  async direct({ C, W }) {
+    await quiet(C);
+    for (const input of [phone, type]) {
+      model.delay = 1;
+      const before = from("coordinator").length;
+      await type(W, "direct-1");
+      await next("coordinator", before);
+      model.delay = 0;
+      const word = input === phone ? "direct-phone" : "direct-typed";
+      await input(C, word);
+      await quiet(W);
+      await quiet(C);
+      expect((await screen(C)).includes(`heard: ${word}`), "the coordinator still answers a direct prompt");
+    }
+    await phone(C, "stay-silent");
+    await quiet(C);
+    expect((await screen(C)).includes("direct answer"), "no_reply cannot replace a direct answer");
+  },
+
+  async posts({ C, W }) {
+    await quiet(W);
+    model.delay = 2;
+    await phone(W, "posts-1");
+    await given("thread", "posts-1");
+    model.delay = 0;
+    await phone(W, "posts-2");
+    await quiet(W);
+    const replies = "heard: posts-1,heard: posts-2";
+
+    await tool(W, "bash", { command: "echo with-preamble" });
+    await given("thread", "with-preamble");
+    await quiet(W);
+    const seen = items(await conversation(C)).filter(item => item.includes('to="user"'));
+    expect(seen.filter(item => item.includes("posts-")).map(item => item.split("\n")[1]).join() === replies, "the coordinator gets each post once");
+    expect(!seen.some(item => item.includes("Stray words")) && seen.at(-1).includes("\nok\n"), "the reply reaches the coordinator, the tool preamble does not");
+    expect(!waiting(), "the phone gets nothing by default");
+  },
+
+  async input({ C, W }) {
+    await quiet(C);
+    model.delay = 1;
+    await locked(stateDir, C, async () => {
+      await type(C, "a-question-under-lock");
+      await until("the input handler is waiting for the lock", () => readActivity(stateDir, C).typed);
+      await type(W, "update-under-lock");
+      await given("thread", "update-under-lock");
+      await pause(0.3);
+    });
     model.delay = 0;
     await quiet(W);
     await quiet(C);
-    before += 1;
-    expect(from("coordinator").length === before, "it adds no step to a working coordinator");
-    const request = await conversation(C);
-    for (const word of ["along-1\n</attached>", "along-2\n</attached>"]) expect(items(request).filter(item => along(item) && item.includes(word)).length === 1, `the coordinator reads ${word} along once`);
-    await clear();
+    await pause(0.5);
+    const chat = await screen(C);
+    expect(chat.includes("heard: a-question-under-lock") && !chat.includes("already processing"), "incoming updates don't preempt a typed prompt");
+  },
+
+  async continuation({ C, W }) {
+    await quiet(C);
+    const before = from("coordinator").length, gate = Promise.withResolvers(), second = Promise.withResolvers();
+    model.hold = gate.promise;
+    try {
+      await tool(C, "thread_list", {});
+      await given("coordinator", "CALL thread_list");
+      await press(C, ..."follow-up-direct", "alt+enter");
+      await until("a follow-up is queued", async () => (await screen(C)).includes("follow-up-direct"));
+      model.hold = second.promise;
+      gate.resolve();
+      await given("coordinator", "follow-up-direct");
+      model.hold = undefined;
+      await prompt(W, "late-correction");
+      await quiet(W);
+    } finally {
+      model.hold = undefined;
+      gate.resolve();
+      second.resolve();
+    }
+    await quiet(C);
+    const chat = await screen(C);
+    const request = from("coordinator").slice(before).find(request => request.messages.at(-1).text === "follow-up-direct");
+    expect(request?.messages.at(-2).text === "direct answer" && chat.includes("heard: follow-up-direct"), "no_reply cannot replace the answer between a tool call and a follow-up");
+  },
+
+  async queued({ C, W }) {
+    for (const phoneToo of [false, true]) {
+      await quiet(C);
+      const gate = Promise.withResolvers(), before = from("coordinator").length, word = `queued-question-${phoneToo}`;
+      model.hold = gate.promise;
+      try {
+        await type(W, "observe-with-tool");
+        await next("coordinator", before);
+        await press(C, ...word, "alt+enter");
+        await until("queued question", async () => (await screen(C)).includes(word));
+        if (phoneToo) {
+          await phone(C, "a direct question");
+          await phone(W, "trailing update");
+        }
+      } finally {
+        model.hold = undefined;
+        gate.resolve();
+      }
+      await quiet(W);
+      await quiet(C);
+      const request = from("coordinator").slice(before).find(request => request.messages.at(-1).text === word);
+      const prior = request?.messages.at(-2);
+      expect(phoneToo ? prior?.text === "direct answer" : prior?.role === "tool", "only a delivered request, not a queued one, precludes silence");
+    }
+  },
+
+  async partial({ C, W }) {
+    await quiet(C);
+    const before = from("thread").length, seen = (await posts(C, W)).length;
+    model.partial = true;
+    await prompt(W, "recover-length");
+    await quiet(W);
+    await quiet(C);
+    const updates = await posts(C, W);
+    expect(from("thread").length > before + 1 && updates.length === seen + 1 && !updates.includes("Abandoned words"), "only the retry is observed");
+  },
+
+  async beforeQuestion({ C, W }) {
+    await quiet(C);
+    model.delay = 2;
+    await type(C, "working-now");
+    await given("coordinator", "working-now");
+    await type(W, "correction-1");
+    await given("thread", "correction-1");
+    model.delay = 0;
+    const before = from("coordinator").length;
+    await phone(C, "decision-1");
+    const request = await next("coordinator", before), mail = items(request);
+    const earlier = mail.findIndex(item => along(item) && item.includes("correction-1"));
+    expect(earlier >= 0 && earlier < mail.findIndex(item => item.includes("decision-1")), "a direct question includes the earlier correction");
+    await quiet(W);
+    await quiet(C);
+    expect((await screen(C)).includes("heard: decision-1"), "the question gets its own answer");
   },
 
   async opened({ C, W }) {
@@ -282,7 +536,6 @@ const cases = {
     const request = await conversation(C);
     expect(items(request).filter(item => along(item) && item.includes("opened-1\n</attached>")).length === 1, "what was said meanwhile comes once, as a copy");
     await call("open", { id: W });
-    await clear();
   },
 
   async typed({ C, W }) {
@@ -372,13 +625,17 @@ const cases = {
     expect(mail.includes(`<attached from="user" id="${id}">\nattach-1\n</attached>`), "the message carries the user's own words, by their id");
   },
 
-  async reply({ W }) {
-    await phone(W, "reply-1");
-    const { messages } = await call("collect", { wait: 30 });
-    expect(messages.some(message => message.text === "heard: reply-1"), "the phone collects what the agent says in its chat");
+  async reply({ C, W }) {
+    model.empty = true;
+    await phone(W, 'CALL message_send {"to":"client:phone","text":"reply-1 with-preamble"}');
+    const message = await receive();
+    expect(message.text === "reply-1 with-preamble" && message.session === W, "the client receives its addressed reply");
+    await quiet(W);
+    const copies = items(await conversation(C)).filter(item => item.includes(`id="${message.id}"`));
+    expect(copies.length === 1 && copies[0].includes('to="client:phone"'), "the coordinator sees the addressed answer even with no later chat post");
     await tool(W, "message_send", { to: "user", text: "reply-2" });
-    expect(forUser("reply-2").length === 0, "an agent cannot send the user mail");
-    await clear();
+    await quiet(W);
+    expect(!waiting(), "no replay and nothing addressed to the user");
   },
 
   async name({ W }) {
@@ -390,34 +647,47 @@ const cases = {
   async answers({ C }) {
     const silent = await begin(C, "Silent", "silent-1");
     await quiet(silent);
-    expect(String(await told(C, silent)) === "idle", "it is told the last words of a thread that did not report");
+    expect(String(await posts(C, silent)) === "heard: silent-1", "it sees the answer of a thread that did not send a message");
     const waits = await begin(C, "Waits", "SLEEP 5");
     await until("its command goes on in the background", async () => (await view(waits)).running.length);
-    await pause(1);
-    expect(String(await told(C, waits)) === "", "it is not told while the thread waits for a command");
+    await given("coordinator", 'title="Waits" to="user"');
+    expect(String(await posts(C, waits)) === "ok", "it sees the waiting reply, not the command");
     await quiet(waits);
-    expect(String(await told(C, waits)) === "idle", "it is told when the command is over");
+    expect(String(await posts(C, waits)) === "ok,heard: (no output)", "the result follows the waiting reply");
     const reports = await begin(C, "Reports", 'CALL message_send {"to":"coordinator","text":"report-1"}');
     await quiet(reports);
-    expect(String(await told(C, reports)) === "idle" && startedBy("coordinator", "report-1") === 1, "it is told how a thread ends that sent it a message before");
+    expect(!(await told(C, reports)).length && startedBy("coordinator", "report-1") === 1, "no extra stop or idle report");
+  },
+
+  async interrupted({ C }) {
+    const id = await begin(C, "Interrupted", "SLEEP 30");
+    await until("the thread is waiting", async () => (await view(id)).running.length);
+    await given("coordinator", 'title="Interrupted" to="user"');
+    await type(id, "/reload");
+    await until("the command is gone", async () => !(await view(id)).running.length);
+    await quiet(id);
+    const updates = items(await conversation(C)).filter(item => item.startsWith(`<thread id="${id}"`));
+    expect(updates.length === 1 && updates[0].includes('state="interrupted"') && updates[0].includes("result will not arrive"), "a reload interrupts a wait instead of replaying progress");
   },
 
   async asks({ C, W }) {
-    await quiet(W);
-    const asker = await begin(C, "Asker", `CALL message_send ${JSON.stringify({ to: W, text: "SLEEP 5" })}`);
-    await until("the other one works", async () => (await view(W)).running.length);
-    expect(String(await told(C, asker)) === "", "a thread that waits for another one is not done");
+    const asker = await begin(C, "Asker", "asks-1");
+    await quiet(asker);
+    const text = `CALL message_send ${JSON.stringify({ to: asker, text: "answer-1" })}`;
+    await tool(asker, "message_send", { to: W, text });
+    await until("the answer arrives", () => from("thread").some(request => request.messages.at(-1).text.includes("\nanswer-1\n")));
     await quiet(W);
     await quiet(asker);
-    expect(String(await told(C, asker)) === "idle", "the coordinator is told once, when nothing can come any more");
+    const seen = items(await conversation(asker)).filter(item => item.includes(`from="${W}"`));
+    expect(seen.length === 1 && seen[0].includes("\nanswer-1\n"), "a peer gets only the answer addressed to it");
   },
 
   async subagent({ C }) {
     const id = await begin(C, "Delegates", 'CALL subagent_start {"title":"Look","instruction":"SLEEP 1"}');
     await until("its subagent works", async () => (await view(id)).running.length);
-    expect(String(await told(C, id)) === "", "a thread that waits for a subagent is not done");
+    await given("coordinator", 'title="Delegates" to="user"');
     await quiet(id);
-    expect(String(await told(C, id)) === "idle", "the coordinator is told when the subagent is over");
+    expect((await posts(C, id)).length === 2, "the coordinator sees progress and the result, not a subagent notice");
     expect(count(await conversation(id), "subagent", "ok") === 1, "the thread has the subagent's last words once");
   },
 
@@ -428,28 +698,28 @@ const cases = {
     await script(id, "go-on");
     await quiet(id);
     expect((await view(id)).state === "idle", "it goes on when it gets a message");
-    await clear();
     await type(C, "FAIL");
-    await until("the user is told", () => forUser("failed: ").length === 1);
-    await clear();
+    await until("the coordinator failed", async () => (await view(C)).state === "failed");
   },
 
   async limit({ C }) {
     const ids = [];
     for (const title of ["One", "Two", "Three"]) ids.push(await begin(C, title, `limit-${title}`));
     for (const id of [...ids, C]) await quiet(id);
-    await clear();
     model.down = true;
     const before = from("coordinator").length;
     for (const id of ids) await script(id, "limit-go");
     await until("every thread failed", async () => (await sessions()).filter(({ id, state }) => ids.includes(id) && state === "failed").length === ids.length);
     await quiet(C);
     await pause(3);
-    expect(from("coordinator").length === before + 1 && forUser("failed: ").length === 1, "threads that fail do not wake a coordinator that failed itself, and the user is told once");
+    expect(from("coordinator").length === before + 1 && (await view(C)).state === "failed", "threads that fail do not wake a coordinator that failed itself");
     model.down = false;
-    const after = await conversation(C);
+    await script(ids[0], "limit-recovered");
+    await quiet(ids[0]);
+    await quiet(C);
+    const after = from("coordinator").at(-1);
+    expect(after.messages.at(-1).text.includes("heard: limit-recovered"), "a new reply wakes the coordinator after failure");
     expect(ids.every(id => items(after).some(item => item.startsWith(`<thread id="${id}"`) && item.includes('state="failed"'))), "it reads of each of them in its next turn");
-    await clear();
   },
 
   async crash({ C }) {
@@ -491,7 +761,8 @@ const cases = {
     expect(from("coordinator").length <= before + 1 && String(await told(C, id)) === "stopped", "the coordinator gets a copy that says the user stopped it, and is not woken");
     await type(id, "taken-2");
     await quiet(id);
-    expect(String(await told(C, id)) === "stopped,idle", "it is told once the thread ends a turn by itself");
+    const resumed = items(await conversation(C)).filter(item => along(item) && item.includes("taken-2"));
+    expect(resumed.length === 2, "it gets the user's follow-up and the answer");
   },
 
   async closedWhileAsked({ C }) {
@@ -508,29 +779,30 @@ const cases = {
     const id = await begin(C, "Shared", "SLEEP 1");
     await type(id, "also-webp");
     await quiet(id);
-    expect(String(await told(C, id)) === "idle", "the coordinator is told once");
+    expect(items(await conversation(C)).filter(item => along(item) && item.includes("also-webp")).length === 2, "the coordinator gets the steer and reply once");
     await type(id, "thanks");
     await quiet(id);
     const request = await conversation(C);
-    expect(items(request).filter(item => item.startsWith(`<thread id="${id}"`)).length === 1 && items(request).some(item => along(item) && item.includes("thanks")), "a chat with the user is only read along");
+    expect(items(request).filter(item => along(item) && item.includes("thanks")).length === 2, "the later exchange also reaches it once");
     await call("resolve", { id });
     const refused = await script(id, "tick").then(() => false, error => /resolved/.test(error.message));
     await phone(id, "one more thing");
     expect(refused && !(await view(id)).resolved, "a script cannot reopen a resolved thread, the user can");
     await quiet(id);
-    await clear();
   },
 
   async phone({ C, W }) {
     await quiet(W);
     await phone(W, "phone-1");
     const mail = items(await conversation(W)).find(item => item.includes("phone-1"));
-    expect(/^<message id="([^"]+)" from="Phone">\n<attached from="user" id="\1">\nphone-1\n<\/attached>\n<\/message>$/.test(mail), `the thread reads who sent it and what the user said: ${mail}`);
-    expect(forUser("heard: phone-1").length === 1, "the thread's last words wait for the user, once");
-    await phone(W, "SLEEP 2");
+    expect(/^<message id="([^"]+)" from="client:phone">\n<attached from="user" id="\1">\nphone-1\n<\/attached>\n<\/message>$/.test(mail), `the thread reads the return address and the user's words: ${mail}`);
+    expect(!waiting(), "local words stay in the chat");
+    await tool(W, "message_send", { to: "client:phone", text: "I'm on it" });
     await quiet(W);
-    expect(userMail().length === 2, "a command in between changes nothing");
-
+    await type(W, "back at my desk");
+    await quiet(W);
+    const sent = await receive();
+    expect(sent.text === "I'm on it" && !waiting(), "only explicit messages reach the phone");
     await phone(C, "phone-words", "phone-own");
     const said = items(await conversation(C)).find(item => item.includes("phone-own")), [, id] = said.match(/id="([^"]+)"/);
     expect(said.includes("phone-words\n</attached>\nphone-own"), "the user's words and the program's are apart");
@@ -538,7 +810,6 @@ const cases = {
     await until("the thread gets it", () => startedBy("thread", "passed-on") === 1);
     const passed = items(await conversation(W)).find(item => item.includes("passed-on"));
     expect(passed.includes("phone-words\n</attached>") && !passed.includes("phone-own"), "the coordinator passes on only the user's words");
-    await clear();
   },
 
   async phoneOpens({ C, W }) {
@@ -547,9 +818,8 @@ const cases = {
     await script(C, "tick-closed");
     expect((await view(C)).state === "closed", "a script's text waits for a closed coordinator");
     await phone(C, "anyone-there");
-    await until("the user gets an answer", () => forUser("anyone-there").length === 1);
+    await until("the coordinator answers", async () => (await view(C)).open && (await screen(C)).includes("heard: anyone-there"));
     await call("open", { id: W });
-    await clear();
   },
 
   async phoneCrash({ C, W }) {
@@ -559,18 +829,18 @@ const cases = {
     await given("coordinator", "lost-1");
     process.kill(await pid(C), "SIGKILL");
     model.delay = 0;
-    await until("the user is told", async () => await sessions() && forUser("failed: ").length === 1);
+    await until("the coordinator failed", async () => (await view(C)).state === "failed");
+    expect(!waiting(), "a crash is not a client reply");
     await call("open", { id: C });
     await quiet(C);
     await call("open", { id: W });
-    await clear();
   },
 
   async server({ C }) {
     const url = "http://127.0.0.1:8766", up = () => fetch(url).then(response => response.ok, () => false);
     const id = await begin(C, "Server", 'CALL job_start {"command":"python3 -u -m http.server 8766 --bind 127.0.0.1"}');
     await quiet(id);
-    expect(await up() && String(await told(C, id)) === "idle" && (await view(id)).running.length === 1, "the thread is done and its server runs");
+    expect(await up() && (await view(id)).state === "idle" && (await view(id)).running.length === 1, "the thread is done and its server runs");
     await tool(C, "thread_resolve", { id });
     await until("it is refused", () => results("still runs job-1").length);
     await quiet(C);
@@ -654,7 +924,7 @@ try {
     } catch (error) {
       failed += 1;
       console.log(`FAILED  ${name}: ${error.message}`);
-      Object.assign(model, { delay: 0, summary: { text: "Summary." } });
+      Object.assign(model, { delay: 0, down: false, summary: { text: "Summary." } });
     }
   }
 } finally {

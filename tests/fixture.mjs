@@ -88,6 +88,10 @@ export function fixture(t) {
   // Each side of the contract, with this fixture's state folder and fake hc filled in.
   const call = side => Object.fromEntries(Object.entries(side).map(([name, action]) => [name, (options = {}, ...rest) => action({ stateDir, ...options }, ...(rest.length ? rest : [io]))]));
   const as = (id, tool, args) => agent.act({ stateDir, id, tool, args }, io);
+  const end = ({ id, state = "idle", text = "" }) => {
+    if (state === "idle") extension.posted({ stateDir, id, text });
+    return extension.ended({ stateDir, id, state, error: state === "failed" ? text : undefined }, io);
+  };
   const enter = (terminal, conversation, extra = {}) => call(extension).enter({ folder, terminal: terminal.address, pid: ME, conversation: { id: conversation }, env: {}, ...extra });
   // The session's agent sits in a terminal of its own.
   const open = (record, status = "idle") => {
@@ -99,7 +103,7 @@ export function fixture(t) {
   const mail = id => extension.mail({ stateDir, id }).items;
   const runs = () => io.calls.filter(args => args[0] === "run");
   return {
-    stateDir, folder, io, removed, save, project, thread, waiting, left, started, bound, as, enter, open, state, record, activity, mail, runs,
+    stateDir, folder, io, removed, save, project, thread, waiting, left, started, bound, as, end, enter, open, state, record, activity, mail, runs,
     client: call(client), extension: call(extension),
   };
 }

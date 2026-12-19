@@ -16,20 +16,18 @@ function world(t) {
     agents.set(who.id, { agent, row });
     writeActivity(f.stateDir, who.id, { pid: agent.pid });
   };
-  const told = (box, ...threads) => f.mail(box.id).filter(item => item.type === "thread" && threads.every(who => who.id === item.from)).map(item => [item.from, item.state, item.aside]);
+  const told = (box, thread) => f.mail(box.id).filter(item => item.type === "thread" && (!thread || thread.id === item.from)).map(item => [item.from, item.state, item.aside]);
   for (const who of [P, A, B, C]) open(who);
   return {
     f, P, A, B, C, told,
     again: who => f.enter(agents.get(who.id).row, `new-${who.id}`, { pid: agents.get(who.id).agent.pid, replaced: true }),
     begin: who => f.extension.started({ id: who.id }),
-    end: (who, more) => f.extension.ended({ id: who.id, state: "idle", text: "bye", ...more }),
+    end: (who, more) => f.end({ id: who.id, text: "bye", ...more }),
     runs: (who, ...running) => f.extension.doing({ id: who.id, activity: { running } }),
     write: (who, to, text = "hi") => f.as(who.id, "message_send", { to: to === P ? "coordinator" : to.id, text }),
-    phone: to => f.client.send({ from: "Phone", to: to.id, said: "hello" }),
-    user: async () => (await f.client.collect()).messages.map(message => message.text),
+    phone: to => f.client.send({ client: "phone", to: to.id, userText: "hello" }),
     async read(who) {
       const items = f.mail(who.id);
-      for (const item of items) f.extension.heard({ id: who.id, item });
       await f.extension.stored({ id: who.id, ids: items.map(item => item.id) });
     },
     async die(who, ending = { state: "finished", reason: "exited" }) {
@@ -54,157 +52,61 @@ function world(t) {
   };
 }
 
-test("whoever asked is told once when a thread stops without an answer, with its last words", async t => {
+test("every standalone post reaches the coordinator, even after an interim reply or a change of plans", async t => {
   const w = world(t);
   await w.ask(w.P, w.A);
-  await w.end(w.A);
-  await w.end(w.A);
-  assert.deepEqual(w.told(w.P), [[w.A.id, "idle", false]]);
+  w.runs(w.A, { name: "check", holds: true });
+  await w.end(w.A, { text: "Checking" });
+  w.runs(w.A, { name: "preload", holds: false });
+  await w.end(w.A, { text: "Waiting for preload" });
+  await w.f.extension.typed({ id: w.A.id, text: "Check staging too" });
+  const updates = () => w.f.mail(w.P.id).map(item => item.attached?.[0].text ?? item.text);
+  assert.deepEqual(updates(), ["Checking", "Waiting for preload", "Check staging too"]);
+  w.runs(w.A);
+  w.begin(w.A);
+  w.f.extension.posted({ id: w.A.id, text: "Verified" });
+  await w.end(w.A, { text: "Staging too" });
+  await w.end(w.A, { text: "" });
+  assert.deepEqual(updates(), ["Checking", "Waiting for preload", "Check staging too", "Verified", "Staging too"]);
+  assert.ok(w.f.mail(w.P.id).every(item => item.copy && item.update && !item.aside));
 });
 
-test("asking for status during a job leaves the coordinator's answer for when the job finishes", async t => {
+test("a failure alerts the coordinator, not everyone who wrote; the notice gives a bounded error", async t => {
+  const w = world(t);
+  await w.ask(w.A, w.B);
+  await w.end(w.B, { state: "failed", text: "usage limit " + "x".repeat(9000) });
+  assert.deepEqual([w.told(w.A), w.told(w.P)], [[], [[w.B.id, "failed", false]]]);
+  assert.match(w.f.mail(w.P.id).at(-1).text, /^usage limit x{988}…$/);
+  assert.equal(await w.f.state(w.B.id), "failed");
+});
+
+test("Esc is quiet; a reload that interrupts a wait reports it once without replaying progress", async t => {
   const w = world(t);
   await w.ask(w.P, w.A);
-  w.runs(w.A, { name: "build", holds: true });
+  w.runs(w.A, { name: "job-1", holds: true });
   await w.end(w.A, { text: "Building" });
-  await w.f.extension.typed({ id: w.A.id, text: "Status?" });
-  w.begin(w.A);
-  await w.end(w.A, { text: "Still building" });
-  assert.deepEqual(w.f.mail(w.P.id).filter(item => !item.aside), []);
-
-  w.runs(w.A);
-  w.begin(w.A);
-  await w.end(w.A, { text: "Build passed" });
-  assert.deepEqual(w.f.mail(w.P.id).filter(item => !item.aside).map(item => item.text), ["Build passed"]);
-});
-
-test("after a question goes back, direct discussion stays quiet and a handoff wakes the coordinator once", async t => {
-  const w = world(t);
-  await w.ask(w.P, w.A);
-  await w.end(w.A, { text: "Clear on open or scroll?" });
-  assert.deepEqual(w.told(w.P), [[w.A.id, "idle", false]]);
-  await w.read(w.P);
-
-  await w.f.extension.typed({ id: w.A.id, text: "On open" });
-  w.begin(w.A);
-  await w.write(w.A, w.P, "Fixed and tested. Ready for review.");
-  await w.end(w.A, { text: "Fixed" });
-  await w.f.extension.typed({ id: w.A.id, text: "Thanks" });
-  w.begin(w.A);
-  await w.end(w.A, { text: "You're welcome" });
-  assert.deepEqual(w.f.mail(w.P.id).filter(item => !item.aside).map(item => item.text), ["Fixed and tested. Ready for review."]);
-});
-
-test("an answer is the answer: nothing follows it, and it asks for none", async t => {
-  const w = world(t);
-  await w.ask(w.A, w.B);
-  await w.write(w.B, w.A, "here");
-  await w.end(w.B);
-  assert.deepEqual(w.told(w.A), []);
-  await w.read(w.A);
-  await w.end(w.A);
-  assert.deepEqual([w.told(w.B), w.told(w.P)], [[], []]);
-});
-
-test("the coordinator gets how it ends, also after a message", async t => {
-  const w = world(t);
-  await w.ask(w.P, w.A);
-  await w.write(w.A, w.P, "40%");
-  await w.end(w.A);
-  assert.deepEqual(w.told(w.P), [[w.A.id, "idle", false]]);
-});
-
-test("a thread is not done while a command or someone it asked is still busy", async t => {
-  const w = world(t);
-  await w.ask(w.P, w.A);
-  w.runs(w.A, { name: "job-1", holds: true });
-  await w.end(w.A);
-  assert.deepEqual(w.told(w.P), []);
-  w.runs(w.A);
-  await w.ask(w.A, w.B);
-  await w.end(w.A);
-  assert.deepEqual(w.told(w.P), []);
-  await w.end(w.B);
-  assert.deepEqual(w.told(w.A), [[w.B.id, "idle", false]]);
-  await w.read(w.A);
-  await w.end(w.A);
-  assert.deepEqual(w.told(w.P), [[w.A.id, "idle", false]]);
-});
-
-test("a server that keeps running does not keep a thread from being done", async t => {
-  const w = world(t);
-  await w.ask(w.P, w.A);
-  w.runs(w.A, { name: "job-1 (npm run dev)", holds: false });
-  await w.end(w.A);
-  assert.deepEqual(w.told(w.P), [[w.A.id, "idle", false]]);
-});
-
-test("of three that wait for each other in a circle, one is told", async t => {
-  const w = world(t);
-  await w.ask(w.A, w.B);
-  await w.ask(w.B, w.C);
-  await w.ask(w.C, w.A);
-  for (const who of [w.A, w.B, w.C]) await w.end(who);
-  assert.equal([w.A, w.B, w.C].flatMap(who => w.told(who)).length, 1);
-});
-
-test("an answer that was read is an answer given, even before its sender's turn is over", async t => {
-  const w = world(t), { command } = w.f.io;
-  await w.ask(w.P, w.A);
-  await w.ask(w.A, w.B);
-  let ended;
-  w.f.io.command = async (program, args) => {
-    if (!ended && w.f.mail(w.A.id).length) { ended = true; await w.read(w.A); await w.end(w.A); }
-    return command(program, args);
-  };
-  await w.write(w.B, w.A);
-  await w.end(w.B);
-  assert.deepEqual(w.told(w.P), [[w.A.id, "idle", false]]);
-});
-
-test("a failure tells everyone who waits and the coordinator, whoever asked", async t => {
-  const w = world(t);
-  await w.ask(w.A, w.B);
-  await w.end(w.B, { state: "failed", text: "usage limit" });
-  assert.deepEqual([w.told(w.A), w.told(w.P)], [[[w.B.id, "failed", false]], [[w.B.id, "failed", false]]]);
-  await w.end(w.P, { state: "failed", text: "login needed" });
-  assert.deepEqual(await w.user(), ["failed: login needed"]);
-});
-
-test("a thread the user stopped with Esc is the user's until the user types", async t => {
-  const w = world(t);
-  await w.ask(w.P, w.A);
-  await w.end(w.A, { state: "stopped", text: "" });
-  assert.deepEqual(w.told(w.P), [[w.A.id, "stopped", true]]);
-  w.begin(w.A);
-  await w.end(w.A);
-  assert.deepEqual(w.told(w.P, w.A).at(-1), [w.A.id, "idle", false]);
-});
-
-test("mail that comes as a thread ends belongs to its work: it is told about after that", async t => {
-  const w = world(t);
-  await w.ask(w.P, w.A);
-  await w.write(w.B, w.A, "the answer");
-  await w.end(w.A, { text: "I asked B" });
-  assert.deepEqual(w.told(w.P), []);
-  w.begin(w.A);
-  await w.read(w.A);
-  await w.end(w.A, { text: "Built" });
-  assert.deepEqual(w.f.mail(w.P.id).filter(item => item.type === "thread").map(item => item.text), ["Built"]);
-});
-
-test("/reload and /new end what a thread waited for, but not what the user stopped", async t => {
-  const w = world(t);
-  await w.ask(w.P, w.A);
-  w.runs(w.A, { name: "job-1", holds: true });
-  await w.end(w.A);
-  assert.deepEqual(w.told(w.P), []);
   await w.again(w.A);
-  assert.deepEqual(w.told(w.P), [[w.A.id, "idle", false]]);
+  await w.again(w.A);
+  assert.deepEqual(w.told(w.P), [[w.A.id, "interrupted", false]]);
+  assert.match(w.f.mail(w.P.id).at(-1).text, /result will not arrive/);
   await w.ask(w.P, w.B);
   await w.end(w.B, { state: "stopped", text: "" });
   await w.again(w.B);
   assert.deepEqual(w.told(w.P, w.B), [[w.B.id, "stopped", true]]);
+});
+
+test("Esc quiets waiting copies and notices, not direct mail or later updates", async t => {
+  const w = world(t);
+  w.begin(w.P);
+  await w.end(w.A, { text: "progress" });
+  await w.end(w.B, { state: "failed", text: "offline" });
+  await w.write(w.A, w.P, "question");
+  await w.phone(w.P);
+  await w.end(w.P, { state: "stopped", text: "" });
+  await w.end(w.C, { text: "later" });
+  assert.deepEqual(w.f.mail(w.P.id).map(item => [item.from, item.aside]), [
+    [w.A.id, true], [w.B.id, true], [w.A.id, false], ["client:phone", false], [w.C.id, false],
+  ]);
 });
 
 test("closing or deleting a project ends the coordinator first, so its threads do not wake it", async t => {
@@ -219,11 +121,11 @@ test("closing or deleting a project ends the coordinator first, so its threads d
   }
 });
 
-test("closing a thread tells who waits, and the coordinator gets a copy; who closed it knows", async t => {
+test("the coordinator quietly learns that the user closed a thread, not that it closed one itself", async t => {
   const w = world(t);
   await w.ask(w.A, w.B);
   await w.f.client.close({ id: w.B.id });
-  assert.deepEqual([w.told(w.A), w.told(w.P)], [[[w.B.id, "closed", false]], [[w.B.id, "closed", true]]]);
+  assert.deepEqual([w.told(w.A), w.told(w.P)], [[], [[w.B.id, "closed", true]]]);
   await w.ask(w.P, w.C);
   await w.f.as(w.P.id, "thread_stop", { id: w.C.id });
   assert.deepEqual(w.told(w.P, w.C), []);
@@ -237,20 +139,7 @@ test("a turn that closing cuts short is closed, not stopped by the user", async 
     return command(program, args);
   };
   await w.f.client.close({ id: w.A.id });
-  assert.deepEqual(w.told(w.P), [[w.A.id, "closed", false]]);
-});
-
-test("a wait that runs through a closed thread is over", async t => {
-  const w = world(t);
-  await w.phone(w.P);
-  w.begin(w.P);
-  await w.read(w.P);
-  await w.ask(w.P, w.A);
-  await w.write(w.P, w.A, "more");
-  await w.ask(w.A, w.B);
-  await w.f.as(w.P.id, "thread_stop", { id: w.A.id });
-  await w.end(w.P);
-  assert.deepEqual(await w.user(), ["bye"]);
+  assert.deepEqual(w.told(w.P), [[w.A.id, "closed", true]]);
 });
 
 test("a message that comes while a thread is closing opens it again", async t => {
@@ -316,7 +205,7 @@ test("a dialog in a thread tells the coordinator, once for each", async t => {
   assert.deepEqual(w.told(w.P), [[w.A.id, "blocked", false], [w.A.id, "blocked", false]]);
 });
 
-test("a project that died with its threads settles when it opens: who waits is told, nothing starts, and the endings are copies", async t => {
+test("a project that died with its threads settles when it opens: old alerts start nothing", async t => {
   const w = world(t);
   await w.ask(w.P, w.A);
   await w.ask(w.A, w.B);
@@ -333,20 +222,21 @@ async function resolvedWhileShown(t) {
   await w.ask(w.B, w.A);
   await w.ask(w.A, w.C);
   await w.end(w.A);
+  await w.read(w.P);
   assert.equal((await w.f.as(w.P.id, "thread_resolve", { id: w.A.id })).value.state, "resolved");
   return { ...w, state: async who => { const { open, resolved, state } = await view(who); return [open, resolved, state]; }, leave: () => w.f.client.shown({ from: "PC", id: w.A.id, shown: false }) };
 }
 
-test("a thread that is resolved while it is shown stays open, is over for everyone else at once, and closes when it is no longer shown", async t => {
+test("a resolved thread on screen stays open for reading and accepts no peer mail", async t => {
   const w = await resolvedWhileShown(t);
   assert.deepEqual(await w.state(w.A), [true, true, "resolved"]);
-  assert.deepEqual([w.told(w.B), w.told(w.P)], [[[w.A.id, "resolved", false]], []]);
+  assert.deepEqual([w.told(w.B), w.told(w.P)], [[], []]);
   await assert.rejects(w.write(w.C, w.A), /resolved/);
   await w.end(w.C);
-  assert.deepEqual([w.told(w.A), w.f.mail(w.A.id).filter(item => !item.aside)], [[[w.C.id, "idle", true]], []]);
+  assert.deepEqual(w.f.mail(w.A.id), []);
   await w.leave();
   assert.deepEqual(await w.state(w.A), [false, true, "resolved"]);
-  assert.deepEqual([w.told(w.B).length, w.told(w.P).length], [1, 0]);
+  assert.deepEqual(w.told(w.P), []);
 });
 
 test("what makes a resolved thread active again also keeps it open when the user leaves it", async t => {
@@ -367,7 +257,7 @@ test("however a resolved thread closes, its coordinator is not told again", asyn
     const w = await resolvedWhileShown(t);
     w.f.extension.follow({ id: w.P.id }, assert.fail, w.f.io);
     await close(w);
-    assert.deepEqual([(await w.state(w.A))[0], w.told(w.P, w.A), w.told(w.B, w.A).length], [false, [], 1]);
+    assert.deepEqual([(await w.state(w.A))[0], w.told(w.P, w.A), w.told(w.B, w.A).length], [false, [], 0]);
   }
 });
 
@@ -398,41 +288,48 @@ test("a coordinator cannot resolve a thread that has something to do", async t =
   }
 });
 
-test("who was told that a session closed is not told again when it opens", async t => {
+test("the coordinator cannot set aside unread client mail by resolving a closed thread", async t => {
+  const w = world(t);
+  await w.phone(w.A);
+  await w.f.client.close({ id: w.A.id });
+  await assert.rejects(w.f.as(w.P.id, "thread_resolve", { id: w.A.id }), /unread mail and is not running/);
+  assert.deepEqual(w.f.mail(w.A.id).map(item => item.aside), [false]);
+  await w.f.client.resolve({ id: w.A.id });
+  assert.deepEqual(w.f.mail(w.A.id).map(item => item.aside), [true]);
+});
+
+test("a direct message still waits when the user reopens a thread; a close is not an answer", async t => {
   const w = world(t);
   await w.write(w.B, w.A);
   await w.f.client.close({ id: w.A.id });
   await w.f.client.open({ id: w.A.id });
   await w.f.enter(w.f.io.rows.at(-1), "a");
-  assert.deepEqual(w.f.mail(w.A.id).map(({ aside }) => aside), [true]);
-  await w.read(w.A);
-  await w.end(w.A);
-  assert.deepEqual(w.told(w.B), [[w.A.id, "closed", false]]);
+  assert.deepEqual(w.f.mail(w.A.id).map(({ aside }) => aside), [false]);
+  assert.deepEqual(w.told(w.B), []);
 });
 
-test("an ending has the last words, also when the session is closed", async t => {
+test("a close never reports a tool call as the thread's last words", async t => {
   const w = world(t);
   await w.ask(w.P, w.A);
-  w.f.extension.doing({ id: w.A.id, activity: { last: "Found the bug" } });
+  w.f.extension.doing({ id: w.A.id, activity: { last: "bash npm test" } });
   await w.f.client.close({ id: w.A.id });
-  assert.deepEqual(w.f.mail(w.P.id).map(({ state, text }) => [state, text]), [["closed", "Found the bug"]]);
+  assert.deepEqual(w.f.mail(w.P.id).map(({ state, text }) => [state, text]), [["closed", ""]]);
 });
 
-test("the first message after a reboot gets its answer, not the end of what died before", async t => {
+test("a quiet close never repeats an earlier failure", async t => {
+  const w = world(t);
+  await w.end(w.A, { state: "failed", text: "usage limit" });
+  await w.die(w.A);
+  await w.f.client.list();
+  assert.deepEqual(w.f.mail(w.P.id).map(({ state, text }) => [state, text]), [["failed", "usage limit"], ["closed", ""]]);
+});
+
+test("a user message arriving after a crash still wakes the reopened session", async t => {
   const w = world(t);
   await w.die(w.P);
   await w.phone(w.P);
   await w.f.enter(w.f.io.rows.at(-1), "p");
-  assert.deepEqual((await w.f.client.collect()).messages, []);
   assert.deepEqual(w.f.mail(w.P.id).map(({ aside }) => aside), [false]);
-});
-
-test("a client that collects is told of a session that died", async t => {
-  const w = world(t);
-  await w.phone(w.P);
-  await w.read(w.P);
-  await w.die(w.P);
-  assert.match((await w.f.client.collect()).messages[0].text, /^failed/);
 });
 
 test("the coordinator reads along that the user resolved or deleted a thread that was closed", async t => {
@@ -457,5 +354,5 @@ test("a thread that could not be closed goes on as before", async t => {
   await assert.rejects(w.f.client.close({ id: w.A.id }), /could not stop/);
   w.f.io.command = command;
   await w.end(w.A);
-  assert.deepEqual(w.told(w.P), [[w.A.id, "idle", false]]);
+  assert.deepEqual(w.f.mail(w.P.id).map(item => item.text), ["bye"]);
 });

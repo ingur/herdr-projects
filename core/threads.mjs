@@ -19,14 +19,14 @@ export async function start(stateDir, coordinator, { title: wanted, instruction,
 }
 
 export async function stop(stateDir, record, io) {
-  await close(stateDir, record, { state: "closed", except: record.project }, io);
+  await close(stateDir, record, { state: "closed", quiet: true }, io);
   return changed(stateDir, record.id, io);
 }
 
 // A thread usually reports just before its turn ends; give that turn a moment to finish.
 export async function resolve(stateDir, record, by, io) {
   for (let second = 0; !await finish(stateDir, record.id, by, io); second++) {
-    if (second === RESOLVE_WAIT) throw new Error("This thread is still working; wait for its result, then resolve it");
+    if (second === RESOLVE_WAIT) throw new Error("This thread is still working or has unread mail; check it before resolving it");
     await (io.delay ?? delay)(1000);
   }
   if (record.kind === "coordinator") await closeThreads(stateDir, record.id, io);

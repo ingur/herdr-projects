@@ -1,4 +1,5 @@
 import { homedir } from "node:os";
+import { setImmediate } from "node:timers/promises";
 import * as log from "./log.mjs";
 import * as mailbox from "./mailbox.mjs";
 import { fromClient } from "./send.mjs";
@@ -9,15 +10,31 @@ import * as threads from "./threads.mjs";
 
 export const list = (options = {}, io) => sessions.list(stateDirectory(options.stateDir), io);
 
-export const send = (options, io) => fromClient(stateDirectory(options.stateDir), options, io);
+function checkOptions(options, keys) {
+  for (const key of Object.keys(options)) {
+    if (key !== "stateDir" && !keys.includes(key)) throw new Error(`Unknown option: ${key}`);
+  }
+}
 
-export async function collect(options = {}, io) {
-  const stateDir = stateDirectory(options.stateDir), { wait = 0, taken = [] } = options;
-  mailbox.remove(stateDir, "user", taken);
-  await sessions.survey(stateDir, io);
-  if (wait) await mailbox.arrival(stateDir, "user", wait);
-  const { items, errors } = mailbox.read(stateDir, "user");
-  return { messages: items, errors };
+export async function send(options, io) {
+  checkOptions(options, ["client", "to", "userText", "text"]);
+  return fromClient(stateDirectory(options.stateDir), options, io);
+}
+
+export async function receive(options) {
+  checkOptions(options, ["client", "signal"]);
+  const stateDir = stateDirectory(options.stateDir), owner = mailbox.address(options.client), { signal } = options;
+  if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError("signal must be an AbortSignal");
+  return mailbox.take(stateDir, owner, signal);
+}
+
+export async function listen(options, handler) {
+  if (typeof handler !== "function") throw new TypeError("listen needs a message handler");
+  for (;;) {
+    await handler(await receive(options));
+    // Let cancellation run even when the handler is synchronous and the mailbox stays full.
+    await setImmediate();
+  }
 }
 
 export async function open(options, io) {

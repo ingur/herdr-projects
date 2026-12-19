@@ -37,7 +37,8 @@ export function fileNames(directory) {
 
 const recordPath = (stateDir, id) => join(stateDir, "records", `${id}.json`);
 
-export const readRecord = (stateDir, id) => ID.test(id) ? readJson(recordPath(stateDir, id)) : undefined;
+export const isSessionId = id => typeof id === "string" && ID.test(id);
+export const readRecord = (stateDir, id) => isSessionId(id) ? readJson(recordPath(stateDir, id)) : undefined;
 
 export function readRecords(stateDir) {
   const records = [], errors = [];
@@ -63,7 +64,7 @@ export const removeRecord = (stateDir, id) => rmSync(recordPath(stateDir, id), {
 
 // The session's own agent writes this, or whoever holds its lock while it has none or is not at work.
 const activityPath = (stateDir, id) => join(stateDir, "activity", `${id}.json`);
-export const readActivity = (stateDir, id) => ({ turn: false, running: [], owes: [], ...readJson(activityPath(stateDir, id)) });
+export const readActivity = (stateDir, id) => ({ turn: false, running: [], ...readJson(activityPath(stateDir, id)) });
 export const writeActivity = (stateDir, id, fields) => writeJson(activityPath(stateDir, id), { ...readActivity(stateDir, id), ...fields });
 export const removeActivity = (stateDir, id) => rmSync(activityPath(stateDir, id), { force: true });
 

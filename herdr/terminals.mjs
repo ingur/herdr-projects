@@ -10,7 +10,7 @@ const UNLABEL = {
 
 const launcher = stateDir => join(stateDir, "bin", "control");
 
-export const control = stateDir => JSON.stringify({ version: 4, command: [launcher(stateDir)] });
+export const control = stateDir => JSON.stringify({ version: 5, command: [launcher(stateDir)] });
 
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
 const script = fileURLToPath(new URL("../control.mjs", import.meta.url));

@@ -123,7 +123,7 @@ export class List {
 
   // The sidebar as a narrow rail: each project is its mark and the most urgent of its states.
   cell(t, project) {
-    const most = mostUrgent([project, ...threadsOf(project.id)]), on = project.id === shownProject();
+    const most = mostUrgent([project, ...threadsOf(project.id).filter(isActive)]), on = project.id === shownProject();
     const cell = h_flex().id(project.id).self_center().w(36).h(26).gap(3).flex_none().rounded(6).items_center().justify_center().cursor_pointer()
       .when(on, el => el.bg(t.selected)).when(!on, el => el.hover(s => s.bg(t.hover)))
       .tooltip(describe(project)).on_click(() => actions.open(project.id))

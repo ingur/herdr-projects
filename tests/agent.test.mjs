@@ -7,7 +7,7 @@ import { fixture } from "./fixture.mjs";
 const names = kind => agent.tools.filter(tool => tool.kinds.includes(kind)).map(tool => tool.name);
 
 test("a session has the tools of its kind, each with a text for every parameter", () => {
-  assert.deepEqual(names("plain"), ["title_set"]);
+  assert.deepEqual(names("plain"), ["message_send", "title_set"]);
   assert.deepEqual(names("thread"), ["thread_list", "thread_read", "message_send", "message_read", "title_set"]);
   assert.deepEqual(names("coordinator"), Object.keys(tools));
   for (const { name, description, parameters } of agent.tools) {
@@ -20,6 +20,7 @@ test("core refuses a tool that is not of the session's kind, whoever asks", asyn
   const f = fixture(t), plain = f.save(), worker = f.thread(f.project(), "Worker");
   await assert.rejects(f.as(plain.id, "thread_list", {}), /thread_list is not a tool of a plain session/);
   await assert.rejects(f.as(worker.id, "thread_resolve", { id: worker.id }), /is not a tool of a thread session/);
+  await assert.rejects(f.as(worker.id, "no_reply", {}), /is not a tool of a thread session/);
   await assert.rejects(f.as("thread-99", "message_send", { to: "user", text: "hi" }), /No session thread-99/);
 });
 
@@ -62,6 +63,8 @@ test("the instructions follow the session's kind, and only plain chats retitle t
     assert.doesNotMatch(told(kind), /title_set/);
   }
   assert.match(told("plain", "agent"), /title_set/);
+  assert.match(told("thread"), /message_send.*answer or blocker/);
+  assert.match(told("coordinator"), /no_reply/);
   assert.doesNotMatch(told("thread", "agent"), /title_set/);
   assert.doesNotMatch(told("plain"), /thread|coordinator|`attach`/);
   assert.match(told("coordinator"), /coordinator of the project "Parser"/);

@@ -97,7 +97,7 @@ const actions = {
   },
   message_send: {
     label: "Send message",
-    kinds: PROJECT,
+    kinds: ALL,
     output: object({ recipients: { type: "array", items: object({ id: string, title: string, error: string, closed: { type: "boolean" } }, ["id"]) } }),
     parameters: object({
       to: { anyOf: [string, { type: "array", items: string, minItems: 1 }] }, text: { ...string, maxLength: 100000 },
@@ -112,7 +112,7 @@ const actions = {
     label: "Read message",
     kinds: PROJECT,
     output: object({
-      id: string, from: string, from_title: string, to: string, to_title: string, attached, text: string, created: string,
+      id: string, from: string, from_title: string, to: string, to_title: string, attached, text: { type: "string" }, created: string,
     }, ["id", "from", "to", "text"]),
     parameters: object({ id: string }),
     async run(stateDir, me, { id }) {
@@ -122,6 +122,13 @@ const actions = {
         value: { id, from, from_title: fromTitle, to, to_title: toTitle, attached, text, created },
       };
     },
+  },
+  no_reply: {
+    label: "No reply",
+    kinds: COORDINATOR,
+    output: object({}),
+    parameters: object({}),
+    run: () => ({ text: "", value: {} }),
   },
   title_set: {
     label: "Set title",

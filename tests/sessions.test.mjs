@@ -17,9 +17,21 @@ test("every agent in a terminal is a session: a new conversation becomes a plain
 
 test("the command a session's terminal advertises reaches core with that session's state folder", async t => {
   const f = fixture(t), terminal = f.io.terminal({}), { session } = await f.enter(terminal, "said-in");
-  const { command: [program, ...args] } = JSON.parse(terminal.labels["projects.control"]);
+  const { version, command: [program, ...args] } = JSON.parse(terminal.labels["projects.control"]);
+  assert.equal(version, 5);
   const { stdout } = await promisify(execFile)(program, [...args, "seen", JSON.stringify({ id: session.id })], { env: { ...process.env, PROJECTS_STATE_DIR: "/elsewhere" } });
   assert.deepEqual(JSON.parse(stdout), {});
+});
+
+test("a clean restart advertises the current control version and lists the saved session once", async t => {
+  const f = fixture(t), project = f.project({ conversation: { id: "saved", saved: true } });
+  const terminal = f.io.terminal(f.waiting(project.id));
+  const descriptor = JSON.parse(terminal.labels["projects.control"]);
+  terminal.labels["projects.control"] = JSON.stringify({ ...descriptor, version: 4 });
+  const { session } = await f.enter(terminal, "saved");
+  assert.equal(session.id, project.id);
+  assert.equal(JSON.parse(terminal.labels["projects.control"]).version, 5);
+  assert.deepEqual((await f.client.list()).sessions.map(view => [view.id, view.open]), [[project.id, true]]);
 });
 
 test("a session core started is entered by the first agent in its terminal, and by no other process after it", async t => {
@@ -102,7 +114,7 @@ test("a name the user gives inside the agent is the title, under the one rule fo
   await assert.rejects(f.extension.named({ id: plain.id, title: "x".repeat(81) }), /1 to 80/);
   await assert.rejects(f.extension.named({ id: plain.id, title: "User" }), /used as a title/);
   await assert.rejects(f.extension.named({ id: plain.id, title: "Thread-3" }), /used as a title/);
-  await assert.rejects(f.extension.named({ id: plain.id, title: "ｕser" }), /used as a title/);
+  for (const title of ["ｕser", "client:voice", "Client:0_A-b", "ｃｌｉｅｎｔ:voice"]) await assert.rejects(f.extension.named({ id: plain.id, title }), /used as a title/);
   for (const hidden of ["user\u200b", "u\u00adser", "\u200b", "\u202eresu"]) await assert.rejects(f.extension.named({ id: plain.id, title: hidden }), /1 to 80 characters/);
   const { session } = await f.extension.named({ id: plain.id, title: "Parser" });
   assert.deepEqual([session.title, session.titleSource], ["Parser", "user"]);
@@ -125,7 +137,7 @@ test("a terminal waits for the session its agent left, whoever started it", asyn
 test("a plain session with no conversation to come back to and no mail does not outlive its agent", async t => {
   const f = fixture(t), empty = f.io.terminal({}), asked = f.io.terminal({});
   const gone = (await f.enter(empty, "never-saved")).session, kept = (await f.enter(asked, "also-never-saved")).session;
-  await f.client.send({ from: "Build", to: kept.id, text: "for later" });
+  await f.client.send({ client: "build", to: kept.id, text: "for later" });
 
   await f.extension.leave({ terminal: empty.address, pid: ME });
   await f.extension.leave({ terminal: asked.address, pid: ME });
@@ -152,7 +164,7 @@ test("a message sent while a plain session goes with its agent is refused, not d
   } };
   const leaving = f.extension.leave({ terminal: terminal.address, pid: ME }, slow);
   await unlabelling;
-  const refused = assert.rejects(f.client.send({ from: "Build", to: session.id, text: "too late" }), /No session/);
+  const refused = assert.rejects(f.client.send({ client: "build", to: session.id, text: "too late" }), /No session/);
   proceed();
   await Promise.all([leaving, refused]);
   assert.deepEqual([f.record(session.id), existsSync(join(f.stateDir, "mailboxes", session.id))], [undefined, false]);
@@ -295,7 +307,7 @@ test("a thread that is resolved while its turn ends is resolved once it has ende
   f.extension.started({ id: worker.id });
   let waits = 0;
   f.io.delay = async () => {
-    if (++waits === 2) await f.extension.ended({ id: worker.id, state: "idle", text: "done" });
+    if (++waits === 2) await f.end({ id: worker.id, text: "done" });
     return delay();
   };
   assert.deepEqual([(await f.as(project.id, "thread_resolve", { id: worker.id })).value.state, waits], ["resolved", 2]);
@@ -316,7 +328,7 @@ test("a session has one state, the same for agents and the sidebar", async t => 
   await see();
   f.extension.doing({ id: worker.id, activity: { running: [{ name: "job-1", holds: false }] } });
   await see();
-  await f.extension.ended({ id: worker.id, state: "failed", text: "usage limit" });
+  await f.extension.ended({ id: worker.id, state: "failed", error: "usage limit" });
   await see();
   assert.deepEqual(states, ["closed", "idle", "working", "blocked", "working", "idle", "failed"].flatMap(state => [state, state]));
 });
@@ -324,7 +336,7 @@ test("a session has one state, the same for agents and the sidebar", async t => 
 test("a session has news when it said something to the user, until the user has seen it", async t => {
   const f = fixture(t), coordinator = f.project(), worker = f.thread(coordinator, "Worker");
   const news = async ({ id }) => (await f.client.list()).sessions.find(view => view.id === id).news;
-  const says = ({ id }) => f.extension.ended({ id, state: "idle", text: "done" });
+  const says = ({ id }) => f.end({ id, text: "done" });
   for (const each of [coordinator, worker]) f.open(each);
   await says(coordinator);
   assert.equal(await news(coordinator), true);
@@ -332,10 +344,10 @@ test("a session has news when it said something to the user, until the user has 
   assert.equal(await news(coordinator), false);
 
   await f.as(coordinator.id, "message_send", { to: worker.id, text: "build it" });
-  f.extension.heard({ id: worker.id, item: f.mail(worker.id)[0] });
   await says(worker);
-  assert.equal(await news(worker), false, "that is for the coordinator");
+  assert.equal(await news(worker), true, "even when the coordinator started the conversation");
   await f.extension.typed({ id: worker.id, text: "run the tests" });
+  assert.equal(await news(worker), false);
   for (let turn = 0; turn < 2; turn++) {
     await says(worker);
     assert.equal(await news(worker), true, "the answer, and later what came of it");
@@ -348,8 +360,8 @@ test("delete removes the sessions, their conversations, mail and project log, an
   const worker = f.thread(project, "Worker", { conversation: { id: "b" } }), unstarted = f.thread(project, "Unstarted");
   const running = f.open(worker);
   const { id } = (await f.extension.typed({ id: project.id, text: "remember this" }));
-  await f.client.send({ from: "Build", to: unstarted.id, text: "waiting" });
-  await f.client.send({ from: "Build", to: other.id, text: "stays" });
+  await f.client.send({ client: "build", to: unstarted.id, text: "waiting" });
+  await f.client.send({ client: "build", to: other.id, text: "stays" });
 
   const { deleted } = await f.client.delete({ id: project.id });
   assert.deepEqual(deleted.sort(), [project.id, worker.id, unstarted.id].sort());

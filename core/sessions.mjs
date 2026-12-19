@@ -1,7 +1,7 @@
 import { statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import * as mailbox from "./mailbox.mjs";
-import * as owed from "./owed.mjs";
+import { notice } from "./messages.mjs";
 import { claim, locked, newsOf, readActivity, readEnvironment, readRecord, readRecords, removeActivity, removeNews, removeRecord, rewrite, session, update, writeActivity, writeRecord } from "./state.mjs";
 import { endings } from "./texts.mjs";
 import * as terminals from "../herdr/terminals.mjs";
@@ -14,7 +14,7 @@ export const threads = (stateDir, project) => readRecords(stateDir).records.filt
 export function title(value) {
   const trimmed = typeof value === "string" ? value.normalize("NFKC").trim() : "";
   if (!trimmed || trimmed.length > 80 || /\p{C}/u.test(trimmed)) throw new Error("Titles must be 1 to 80 characters long");
-  if (/^(coordinator|terminal|user|(session|thread|subagent|job|message)-\w+)$/i.test(trimmed)) throw new Error(`"${trimmed}" can't be used as a title`);
+  if (/^(coordinator|terminal|user|(session|thread|subagent|job|message)-\w+)$/i.test(trimmed) || mailbox.isClientAddress(trimmed.toLowerCase())) throw new Error(`"${trimmed}" can't be used as a title`);
   return trimmed;
 }
 
@@ -34,9 +34,11 @@ export function create(stateDir, fields) {
 
 export const identity = ({ id, kind, project, title, titleSource }) => ({ id, kind, project, title, titleSource });
 
+export const holding = activity => activity.running.some(each => each.holds);
+
 function stateOf(record, observed, activity) {
   if (observed.status === "blocked") return "blocked";
-  if (observed.state === "starting" || activity.starting || activity.turn || owed.holding(activity)) return "working";
+  if (observed.state === "starting" || activity.starting || activity.turn || holding(activity)) return "working";
   if (record.resolved) return "resolved";
   if (activity.error) return "failed";
   return observed.state === "running" ? "idle" : "closed";
@@ -63,16 +65,12 @@ function ordered(views) {
 }
 
 // Looks at every terminal once, and settles what died.
-export async function survey(stateDir, io) {
+export async function list(stateDir, io) {
   const { records, errors } = readRecords(stateDir);
   const rows = records.length ? await terminals.all(io, stateDir) : [];
   const observed = new Map(records.map(record => [record.id, terminals.classify(rows, record.id)]));
   await settle(stateDir, records.filter(({ id }) => observed.get(id).state === "stopped"), io);
-  return { records, errors, observed };
-}
-
-export async function list(stateDir, io) {
-  const { records, errors, observed } = await survey(stateDir, io), news = newsOf(stateDir);
+  const news = newsOf(stateDir);
   const views = records.map(record => view(stateDir, record, observed.get(record.id), undefined, news));
   return { sessions: ordered(views), ...(errors.length ? { errors } : {}) };
 }
@@ -123,24 +121,31 @@ export function launch(stateDir, id, io, place) {
   }, io);
 }
 
-// Whoever resolved a thread knows that it is over.
-export const closing = record => record.resolved ? { state: "resolved", except: record.project } : { state: "closed" };
+export const closing = record => ({ state: "closed", quiet: record.resolved });
+
+export function gone(stateDir, record, { state, quiet, error }) {
+  writeActivity(stateDir, record.id, {
+    pid: undefined, starting: undefined, turn: false, typed: undefined, running: [], since: Date.now(), error,
+  });
+  if (!quiet) notice(stateDir, record, state, state === "failed" ? error : "", state !== "failed");
+}
 
 async function end(stateDir, id, how, io) {
   const held = await terminals.stop(io, await terminals.of(io, id), id);
-  owed.gone(stateDir, rewrite(stateDir, id, record => placeOf(record, held)), how);
+  gone(stateDir, rewrite(stateDir, id, record => placeOf(record, held)), how);
 }
 
-// Under the lock: a message comes before this and is told about, or after it and opens the session again.
+// A message that arrives while a thread closes waits for the lock and can open it again.
 export const stop = (stateDir, id, how, io) => locked(stateDir, id, () => end(stateDir, id, how, io), io);
 
 // A prompt that has not started its turn by then never will.
 const PROMPT_WAIT = 60_000;
+export const prompting = ({ typed = 0 }) => Date.now() - typed < PROMPT_WAIT;
 
 function atWork(stateDir, id) {
-  const { turn, typed = 0, running } = readActivity(stateDir, id);
-  if (turn || Date.now() - typed < PROMPT_WAIT || mailbox.unread(stateDir, id)) return true;
-  if (running.length) throw new Error(`This thread still runs ${running.map(each => each.name).join(", ")}; leave it open, or stop it first`);
+  const activity = readActivity(stateDir, id);
+  if (activity.turn || prompting(activity) || mailbox.unread(stateDir, id)) return true;
+  if (activity.running.length) throw new Error(`This thread still runs ${activity.running.map(each => each.name).join(", ")}; leave it open, or stop it first`);
   return false;
 }
 
@@ -148,11 +153,10 @@ function atWork(stateDir, id) {
 export function finish(stateDir, id, by, io) {
   return locked(stateDir, id, async () => {
     const { state } = await bury(stateDir, id, io), before = session(stateDir, id);
-    if (by === "agent" && (state === "starting" || state === "running" && atWork(stateDir, id))) return false;
+    if (by === "agent" && state === "stopped" && mailbox.unread(stateDir, id)) throw new Error("This thread has unread mail and is not running");
+    if (by === "agent" && (state === "starting" || atWork(stateDir, id))) return false;
     const record = rewrite(stateDir, id, () => ({ resolved: true }));
-    const how = { state: "resolved", except: by === "agent" || before.resolved ? record.project : undefined };
-    if (by === "agent" && record.shown?.length) owed.over(stateDir, record, how);
-    else await end(stateDir, id, how, io);
+    if (by !== "agent" || !record.shown?.length) await end(stateDir, id, { state: "resolved", quiet: by === "agent" || before.resolved }, io);
     mailbox.setAside(stateDir, id);
     return true;
   }, io);
@@ -183,15 +187,15 @@ const wasOpen = (stateDir, id) => {
 };
 
 // A plain session that nothing can bring back.
-export const isSpent = (stateDir, { id, kind, conversation }, io) => kind === "plain" && !io.adapter.resume(conversation) && !mailbox.unread(stateDir, id);
+export const isSpent = (stateDir, { id, kind, conversation }, io) => kind === "plain" && !io.adapter.resume(conversation) && !mailbox.pending(stateDir, id);
 
-// Under the lock, before anything else happens to a session: when its agent is gone, those who wait are told.
+// Settle a lost agent under the lock before changing its session.
 export async function bury(stateDir, id, io) {
   const observed = await terminals.observe(io, id), record = readRecord(stateDir, id);
   if (!record || observed.state !== "stopped" || !wasOpen(stateDir, id)) return observed;
   if (isSpent(stateDir, record, io)) discard(stateDir, id);
   else if (await terminals.closed(io, id, observed)) {
-    owed.gone(stateDir, record, closing(record));
+    gone(stateDir, record, closing(record));
     if (record.kind === "coordinator") await closeThreads(stateDir, id, io);
   } else cutOff(stateDir, record, Boolean(observed.shell));
   return observed;
@@ -203,10 +207,9 @@ export const settle = (stateDir, records, io) => Promise.all(records.filter(({ i
 
 // One that was idle and comes back is nothing to tell about.
 export function cutOff(stateDir, record, back) {
-  const { turn, starting, running, owes, error } = readActivity(stateDir, record.id);
-  if (turn || starting || running.length || owes.length) return owed.gone(stateDir, record, { state: "failed", text: endings.cutOff });
-  owed.gone(stateDir, record, { ...closing(record), quiet: back });
-  writeActivity(stateDir, record.id, { error });
+  const { turn, starting, running, error } = readActivity(stateDir, record.id);
+  if (turn || starting || running.length) return gone(stateDir, record, { state: "failed", error: endings.cutOff });
+  gone(stateDir, record, { state: "closed", quiet: back || record.resolved, error });
 }
 
 export async function rename(stateDir, record, value, by, io) {

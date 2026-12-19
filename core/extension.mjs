@@ -1,10 +1,11 @@
 import * as mailbox from "./mailbox.mjs";
 import * as messages from "./messages.mjs";
-import * as owed from "./owed.mjs";
-import { changed, closeThreads, closing, create, cutOff, died, discard, identity, isSpent, placeOf, rename, settle, threads, title, touch } from "./sessions.mjs";
+import { changed, closeThreads, closing, create, cutOff, died, discard, gone, holding, identity, isSpent, placeOf, prompting, rename, settle, threads, title, touch } from "./sessions.mjs";
 import { locked, readActivity, readRecord, readRecords, removeNews, removeRecord, rewrite, session, stateDirectory, update, writeActivity, writeEnvironment } from "./state.mjs";
 import { endings } from "./texts.mjs";
 import * as terminals from "../herdr/terminals.mjs";
+
+const observation = item => item.type === "thread" || item.copy;
 
 async function notElsewhere(id, row, io) {
   const { labelled } = await terminals.observe(io, id);
@@ -18,13 +19,12 @@ function bind(stateDir, id, row, pid, conversation, io) {
     const labelled = await notElsewhere(id, row, io);
     await terminals.bind(io, stateDir, id, row, pid);
     await terminals.vacate(io, labelled, id, row.address);
-    const { pid: before, stopped, last = "" } = readActivity(stateDir, id);
+    const previous = readActivity(stateDir, id), before = previous.pid;
     const record = rewrite(stateDir, id, record => ({ conversation, ...placeOf(record, row) }));
     if (before && before !== pid) cutOff(stateDir, record, true);
     // One that comes back after it failed has still failed.
-    writeActivity(stateDir, id, { pid, starting: undefined, turn: false, running: [], since: Date.now(), ...(before === pid ? { error: undefined } : {}) });
-    // What it waited for is gone after /reload or /new.
-    if (before === pid && !stopped) owed.answer(stateDir, record, { state: "idle", text: last });
+    writeActivity(stateDir, id, { pid, starting: undefined, turn: false, typed: undefined, running: [], since: Date.now(), ...(before === pid ? { error: undefined } : {}) });
+    if (before === pid && holding(previous)) messages.notice(stateDir, record, "interrupted", endings.interrupted);
   }, io);
 }
 
@@ -38,7 +38,7 @@ async function release(stateDir, record, row, io, label) {
     }
     rewrite(stateDir, record.id, record => placeOf(record, row));
     await label(io, row);
-    owed.gone(stateDir, record, closing(record));
+    gone(stateDir, record, closing(record));
     return true;
   }, io);
   if (!kept) return;
@@ -77,7 +77,7 @@ export async function enter(options, io) {
   terminals.writeControl(stateDir);
   if (kept?.id !== record.id) {
     await settle(stateDir, threads(stateDir, record.id), io);
-    mailbox.setAside(stateDir, record.id, item => item.type === "thread");
+    mailbox.setAside(stateDir, record.id, observation);
   }
   return told(stateDir, record.id, io);
 }
@@ -112,8 +112,13 @@ export async function named(options, io) {
 }
 
 export function mail(options) {
-  const stateDir = stateDirectory(options.stateDir), { items, errors } = mailbox.read(stateDir, session(stateDir, options.id).id);
-  return { items: items.map(item => ({ ...item, content: messages.wrap(item) })), errors };
+  const stateDir = stateDirectory(options.stateDir), record = session(stateDir, options.id);
+  const { items, errors } = mailbox.read(stateDir, record.id);
+  const update = item => record.kind === "coordinator" && Boolean(observation(item) || item.session);
+  return {
+    items: items.map(item => ({ ...item, update: update(item), content: messages.wrap(item) })),
+    prompting: prompting(readActivity(stateDir, record.id)), errors,
+  };
 }
 
 export async function stored(options, io) {
@@ -122,15 +127,10 @@ export async function stored(options, io) {
   await touch(id, io);
 }
 
-export function heard(options) {
-  const stateDir = stateDirectory(options.stateDir);
-  owed.heard(stateDir, session(stateDir, options.id), options.item);
-}
-
 export async function typed(options, io) {
   const stateDir = stateDirectory(options.stateDir), record = session(stateDir, options.id);
   removeNews(stateDir, record.id);
-  writeActivity(stateDir, record.id, { typed: Date.now(), user: true });
+  writeActivity(stateDir, record.id, { typed: Date.now() });
   await update(stateDir, record.id, () => ({ resolved: false }), io);
   touch(record.id, io);
   return messages.typed(stateDir, record, options.text);
@@ -143,7 +143,12 @@ export function doing(options) {
 
 export function started(options) {
   const stateDir = stateDirectory(options.stateDir);
-  writeActivity(stateDir, session(stateDir, options.id).id, { turn: true, typed: undefined, stopped: undefined, error: undefined, since: Date.now() });
+  writeActivity(stateDir, session(stateDir, options.id).id, { turn: true, typed: undefined, error: undefined, since: Date.now() });
+}
+
+export function posted(options) {
+  const stateDir = stateDirectory(options.stateDir);
+  messages.post(stateDir, session(stateDir, options.id), options.text);
 }
 
 export async function ended(options, io) {
@@ -151,7 +156,13 @@ export async function ended(options, io) {
   const { terminal } = await terminals.observe(io, record.id);
   // Closing the session also ends its turn; the user did not stop that one.
   if (terminal && terminals.ending(terminal)) return;
-  owed.ended(stateDir, record, options);
+  const { state, error } = options;
+  writeActivity(stateDir, record.id, { turn: false, typed: undefined, error, since: Date.now() });
+  if (state === "failed") messages.notice(stateDir, record, state, error);
+  if (state === "stopped") {
+    if (record.kind === "coordinator") mailbox.setAside(stateDir, record.id, observation);
+    messages.notice(stateDir, record, state, endings.stopped, true);
+  }
   if (terminal) await terminals.mark(io, terminal.address);
 }
 
@@ -170,7 +181,7 @@ export function follow(options, failed, io) {
     if (row.status !== "blocked") { blocked.delete(record.id); return; }
     if (record.resolved || blocked.has(record.id)) return;
     blocked.add(record.id);
-    owed.tell(stateDir, record, id, "blocked", endings.blocked);
+    messages.notice(stateDir, record, "blocked", endings.blocked);
   };
   const connected = () => settle(stateDir, threads(stateDir, id), io).catch(failed);
   return terminals.follow(io, stateDir, { seen, connected, failed });
