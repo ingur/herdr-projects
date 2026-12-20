@@ -1,6 +1,7 @@
+import { focused } from "herdr";
 import * as actions from "./actions.js";
-import { chat, contents, firstThread, onScreen, openTerminal, panel, picked, pickedPlace, show, shownProject, showSession, terminalsOf, toggleAlone, togglePanel } from "./places.js";
-import { flush, isActive, projects, session, threadsOf } from "./sessions.js";
+import { chat, contents, drawnIn, firstThread, focus, looking, onScreen, openTerminal, panel, picked, pickedPlace, show, shownProject, showSession, terminalsOf, toggleAlone, togglePanel } from "./places.js";
+import { flush, isActive, projects, report, session, threadsOf } from "./sessions.js";
 
 // The projects, and the threads that are open, in the sidebar's order.
 const listed = () => projects().map(({ id }) => id);
@@ -21,6 +22,16 @@ function pick(id) {
   else if (id) openTerminal(id);
 }
 
+function visit(address) {
+  const match = /^((?:session|thread)-\d+)\/(thread-\d+)$/.exec(address);
+  if (!match) return;
+  const source = session(match[1]), target = session(match[2]);
+  if (!source || source.kind === "plain" || !looking(source) || source.terminal !== focused()?.terminal || source.project !== shownProject()) return;
+  if (target?.kind !== "thread" || target.project !== source.project) return report(new Error("This thread isn’t available."));
+  actions.open(target.id);
+  if (target.open && target.terminal === drawnIn("thread")) focus("thread");
+}
+
 const SHOWN = { project: shownProject, thread: () => onScreen("thread") && !panel() && contents().thread?.id };
 const about = action => kind => {
   const id = kind ? SHOWN[kind]() : picked();
@@ -28,7 +39,7 @@ const about = action => kind => {
 };
 
 const COMMANDS = {
-  flush,
+  flush, visit,
   project: number => project(listed()[number - 1]),
   "next-project": () => project(beside(listed(), shownProject(), 1)),
   "previous-project": () => project(beside(listed(), shownProject(), -1)),

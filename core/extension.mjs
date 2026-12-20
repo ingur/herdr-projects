@@ -5,6 +5,8 @@ import { locked, readActivity, readRecord, readRecords, removeNews, removeRecord
 import { endings } from "./texts.mjs";
 import * as terminals from "../herdr/terminals.mjs";
 
+export { navigation } from "../herdr/app.mjs";
+
 const observation = item => item.type === "thread" || item.copy;
 
 async function notElsewhere(id, row, io) {

@@ -37,6 +37,8 @@ To update, finish outstanding work and drain client mail with the old version. S
 2. Click `+`, name your project and pick a folder.
 3. Type what you want to do.
 
+In a **To** row, click a thread title or its open icon to go there. Click elsewhere on the row to expand or collapse the message. Thread links work in fullscreen pi on the same computer as herdr.
+
 Right-click a project or thread to rename, close or delete it. To turn an open pi session into a project, type `/projects new` in it.
 
 ## Shortcuts

@@ -4,9 +4,9 @@ import { promisify } from "node:util";
 
 const run = promisify(execFile);
 
-async function command(program, args) {
+export async function command(program, args, timeout = 120_000) {
   try {
-    const { stdout } = await run(program, args, { timeout: 120_000, maxBuffer: 16 * 1024 * 1024 });
+    const { stdout } = await run(program, args, { timeout, maxBuffer: 16 * 1024 * 1024 });
     return JSON.parse(stdout);
   } catch (error) {
     let message;

@@ -190,6 +190,7 @@ A thread in an answer is `{id, title, state, state_seconds, error?, context?, ru
 | `enter` | `terminal`, `pid`, `conversation`, `folder`, `env`, `replaced?` | The agent started, or changed its conversation. Answers `{session}`: the session this is. |
 | `leave` | `terminal`, `pid` | The user quit the agent; not when it reloads, changes its conversation or is ended by a signal. The session is closed, and a coordinator's threads with it. |
 | `current` | `id` | `{session?}` as it is now. |
+| `navigation` | `id` | If there is a local herdr socket, returns a function that takes a thread id. On a user click it asks Projects to open that thread from this session. The app checks that the source is visible and focused and both belong to the same project. |
 | `project` | `id`, `title?` | The user asked for a project. A plain session becomes a coordinator. Answers `{session}`. |
 | `named` | `id`, `title` | The user named the session inside the agent. Answers `{session}`. |
 | `mail` | `id` | `{items, prompting, errors?}`: what waits in the mailbox, oldest first. Each has `content`, what the agent reads, `update` for coordinator updates, and `aside` when it should wake nobody. `prompting` says the user has submitted a prompt that has not yet started. |

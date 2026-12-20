@@ -4,12 +4,12 @@ import * as agent from "../core/agent.mjs";
 import * as core from "../core/extension.mjs";
 import * as adapter from "./adapter.mjs";
 import { conversation, did, short } from "./shared/conversation.ts";
-import { arrived, folding, listing, mailLine, plain, reading, sending, toolLine } from "./shared/look.ts";
+import { arrived, folding, listing, mailLine, reading, toolLine } from "./shared/look.ts";
+import { navigation, outgoing, type Visit } from "./outgoing.ts";
 
 type Session = { id: string; kind: "plain" | "coordinator" | "thread"; title: string; titleSource: string };
 type Mail = { type: "message" | "thread"; id: string; aside: boolean; update: boolean; from: string; fromTitle?: string; state?: string; text: string; attached?: { text: string }[]; content: string };
-type Args = { to?: string | string[]; text?: string; title?: string; instruction?: string; attach?: string[]; model?: string; thinking?: string };
-type Sent = { content: { text: string }[]; details: { recipients?: { id: string; error?: string }[] } };
+type Args = { title?: string; model?: string };
 type Work = { name: string; holds: boolean };
 type Arrived = { id: string; title: string; state?: string; text: string; update: boolean };
 type Draws = Pick<ToolDefinition<any, any>, "renderShell" | "renderCall" | "renderResult">;
@@ -20,30 +20,21 @@ const usage = "Usage: /projects new [name]";
 const io = { adapter: { ...adapter, read: ({ file }: { file: string }) => ({ text: conversation(file), file }) } };
 
 const party = (name: string) => name === "user" ? "you" : name;
-const titleOf = (id = "") => core.current({ id }).session?.title ?? party(id);
-const withAttached = (text = "", attach: string[] = []) => [text, attach.length && `+ ${attach.length} of your messages`].filter(Boolean).join("\n\n");
-
-function refused({ content, details: { recipients } }: Sent) {
-  if (!recipients) return content[0].text;
-  return recipients.filter(({ error }) => error).map(({ id, error }) => `${titleOf(id)}: ${error}`).join("\n");
-}
+const titleOf = (id = "", fallback = party(id)) => core.current({ id }).session?.title ?? fallback;
 
 const hidden = () => ({ render: () => [], invalidate() {} });
 
-const drawn = {
-  thread_start: sending<Args>(({ title = "" }) => `To ${title}`, ({ instruction, attach }) => withAttached(instruction, attach), "new thread"),
+const renderers = (visit: () => Visit | undefined) => ({
+  thread_start: outgoing("thread_start", titleOf, visit),
   thread_list: listing("thread"),
   thread_read: reading("thread_read", titleOf),
   thread_stop: reading("thread_stop", titleOf),
   thread_resolve: reading("thread_resolve", titleOf),
-  message_send: {
-    ...sending<Args>(({ to = [] }) => `To ${[to].flat().map(titleOf).join(", ")}`, ({ text, attach }) => withAttached(text, attach)),
-    renderResult: (sent: Sent, _options: object, theme: Theme) => plain(theme, refused(sent), "error"),
-  },
+  message_send: outgoing("message_send", titleOf, visit),
   message_read: reading("message_read", id => id),
   no_reply: { renderShell: "self", renderCall: hidden, renderResult: hidden },
   title_set: { ...reading("title_set", titleOf), renderCall: ({ title }: Args, theme: Theme) => toolLine(theme, "title_set", title) },
-} as Record<string, Draws>;
+}) as Record<string, Draws>;
 
 function checkModel(name: string, ctx: ExtensionContext) {
   if (!ctx.modelRegistry.getAll().some(each => `${each.provider}/${each.id}` === name)) throw new Error(`Unknown model: ${name}. Run \`pi --list-models\` to see all models.`);
@@ -70,6 +61,8 @@ export default function projects(pi: ExtensionAPI) {
   const terminal = process.env.HC_TERMINAL_ID, pid = process.pid;
   const running = new Map<string, Work[]>(), unreadable = new Set<string>();
   let me: Session | undefined;
+  let visit: Visit | undefined;
+  const drawn = renderers(() => visit);
   let stopWatching = () => {};
   let stopFollowing: (() => void) | undefined;
   let failure: string | undefined;
@@ -83,6 +76,7 @@ export default function projects(pi: ExtensionAPI) {
   const doing = (activity: object) => { if (me) core.doing({ id: me.id, activity }); };
 
   function show(session: Session | undefined, ctx: ExtensionContext) {
+    if (me?.id !== session?.id || me?.kind !== session?.kind) visit = session && session.kind !== "plain" ? navigation(pi, ctx, session.id) : undefined;
     me = session;
     if (session?.kind === "coordinator") stopFollowing ??= core.follow({ id: session.id }, (error: Error) => notify(ctx, error), io);
     const mine = agent.tools.filter(tool => session && tool.kinds.includes(session.kind)).map(tool => tool.name);
