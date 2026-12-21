@@ -36,6 +36,7 @@ function answer(messages, from) {
     model.empty = false;
     return { text: "" };
   }
+  if (said === "think-first") return { thinking: "Earlier thoughts", text: "Earlier answer" };
   if (said.startsWith("<typed ") && said.includes("queued-question")) return { tool: "no_reply", args: "{}" };
   if (said.startsWith("<typed ") && said.includes("follow-up-direct")) return { tool: "thread_list", args: "{}" };
   if (last.role === "tool") return { text: said.includes("Answer direct requests") ? "direct answer" : "ok" };
@@ -68,6 +69,7 @@ const server = createServer((request, response) => {
     if (reply.error) return response.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: reply.error } }));
     const chunk = (delta, finish = null) => response.write(`data: ${JSON.stringify({ id: "c", object: "chat.completion.chunk", model: "script", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
     response.writeHead(200, { "content-type": "text/event-stream" });
+    if (reply.thinking) chunk({ role: "assistant", reasoning_content: reply.thinking });
     if (reply.preamble) {
       chunk({ role: "assistant", reasoning_content: "Stray thoughts" });
       await pause(0.5);
@@ -368,11 +370,13 @@ const cases = {
   },
 
   async silent({ C, W }) {
-    await quiet(C);
+    await conversation(C, "think-first");
+    const history = /Thinking\.\.\.\s+Earlier answer/;
+    await until("the earlier answer with its collapsed thinking", async () => history.test(await screen(C)));
     await call("seen", { id: C });
     const before = from("coordinator").length, worker = from("thread").length;
     await press(C, ..."draft");
-    const shown = /Stray thoughts|Thinking\.\.\.|Stray words|no_reply|No reply|stray-words/;
+    const shown = /Stray thoughts|Stray words|no_reply|No reply|stray-words/;
     const gate = Promise.withResolvers();
     model.holdAfterWords = gate.promise;
     try {
@@ -382,7 +386,9 @@ const cases = {
       expect(!shown.test(await screen(C)), "a silent reply does not flash on screen");
       await until("the preamble is streaming", () => from("coordinator")[before]?.wordsSent);
       await pause(0.3);
-      expect(!shown.test(await screen(C)), "streamed words stay hidden before no_reply arrives");
+      const live = await screen(C);
+      expect(history.test(live) && live.includes("Working"), "pi keeps the old thinking label and shows work in progress");
+      expect(!shown.test(live), "streamed words stay hidden before no_reply arrives");
     } finally {
       model.holdAfterWords = undefined;
       gate.resolve();
@@ -391,6 +397,7 @@ const cases = {
     await quiet(C);
     await pause(1);
     const chat = await screen(C);
+    expect(history.test(chat) && !/Thinking\.\.\.|Working/.test(chat.split("Earlier answer").at(-1)), "only the earlier thinking label remains");
     expect(chat.includes("draft") && !shown.test(chat) && !(await view(C)).news, "no words, tool row, lost draft or news");
     await press(C, ...[..."draft"].map(() => "backspace"));
     expect(from("coordinator").at(-1).messages.some(message => message.role === "assistant" && message.text.includes("Stray words")), "the provider gets its original content back on replay");

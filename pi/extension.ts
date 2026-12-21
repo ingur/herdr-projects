@@ -203,18 +203,11 @@ export default function projects(pi: ExtensionAPI) {
   // Until the tool call arrives even the first words may belong to a silent turn.
   pi.registerMarkdownTransformer((text, { isStreaming }) => observing && isStreaming ? "" : text, { messageTypes: ["assistant", "assistant-thinking"] });
 
-  function observe(ctx: ExtensionContext, active: boolean) {
-    if (observing === active) return;
-    observing = active;
-    ctx.ui.setWorkingVisible(!active);
-    ctx.ui.setHiddenThinkingLabel(active ? "" : undefined);
-  }
-
   pi.on("before_agent_start", reporting(async (event, ctx) => {
     if (!me) return;
     show(core.current({ id: me.id }).session, ctx);
     quiet = undefined;
-    observe(ctx, me.kind === "coordinator" && event.messageType === "custom" && isUpdate(event.message));
+    observing = me.kind === "coordinator" && event.messageType === "custom" && isUpdate(event.message);
     // Only now has the prompt passed input handlers and model checks. pi inserts this mail before it.
     if (me.kind === "coordinator" && event.messageType === "user") {
       for (const item of due(read(me, ctx).items, ctx)) if (item.update) pi.sendMessage(entryOf(item), { triggerTurn: false });
@@ -234,7 +227,7 @@ export default function projects(pi: ExtensionAPI) {
     return look(ctx);
   }));
   pi.on("message_start", ({ message }, ctx) => {
-    if (observing && message.role === "assistant" && tookRequest(ctx)) observe(ctx, false);
+    if (observing && message.role === "assistant" && tookRequest(ctx)) observing = false;
   });
   pi.on("message_end", ({ message }, ctx) => {
     if (message.role !== "assistant") return;
@@ -275,7 +268,7 @@ export default function projects(pi: ExtensionAPI) {
       const state = event.aborted ? "stopped" : failure ? "failed" : "idle";
       await core.ended({ id: me.id, state, error: failure }, io);
     } finally {
-      observe(ctx, false);
+      observing = false;
       run = undefined;
       later(ctx, 0);
     }
